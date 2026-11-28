@@ -26,12 +26,20 @@ def test_thresholds_at_20L():
 
 def test_shipped_defaults_at_20L():
     """Spec rulebook 2026-10-31: lock arms +2.5L, floor +1.67L, trail from +3.1L at 85k, no trade cap,
-    re-entry step = risk per trade (2.5% of capital)."""
+    re-entry step = risk per trade (2.5% of capital). Loss figures fixed in rupees (2026-11-28)."""
     th = thresholds(percents=RulePercents())
-    assert (th.loss_limit, th.loss_warn1, th.loss_warn2) == (200_000, 100_000, 150_000)
+    assert (th.loss_limit, th.loss_warn1, th.loss_warn2) == (350_000, 150_000, 250_000)
     assert (th.lock_arm, th.lock_floor, th.trail_start, th.trail_distance) == (250_000, 166_600, 312_000, 85_000)
     assert th.max_trades == 0 and th.reentry_floor_step == 50_000
     assert thresholds(10_00_000, RulePercents()).reentry_floor_step == 25_000
+
+
+def test_rupee_loss_figures_ignore_capital_and_zero_falls_back_to_percent():
+    small = thresholds(13_52_081, RulePercents())
+    assert (small.loss_limit, small.loss_warn1, small.loss_warn2) == (350_000, 150_000, 250_000)
+    assert small.lock_arm == round(13_52_081 * 0.125)          # the profit side still scales
+    pct = thresholds(13_52_081, RulePercents(loss_limit_rs=0, loss_warn1_rs=0, loss_warn2_rs=0))
+    assert (pct.loss_limit, pct.loss_warn1, pct.loss_warn2) == (135_208, 67_604, 101_406)
 
 
 def test_loss_warnings_once_then_limit_locks_day():

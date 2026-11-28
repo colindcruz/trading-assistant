@@ -318,7 +318,7 @@ def main() -> None:
     ap.add_argument("--no-loss-limit", action="store_true", help="what-if: profit lock, trade cap and time rules only")
     ap.add_argument("--qty-scale", type=float, default=1.0, help="what-if: scale every fill's quantity (0.5, 0.25)")
     ap.add_argument("--max-trades", type=int, default=0, help="what-if: override the trade cap (0 = spec default 4)")
-    ap.add_argument("--loss-limit-pct", type=float, default=0, help="what-if: loss limit as % of capital (0 = spec default 10)")
+    ap.add_argument("--loss-limit-pct", type=float, default=0, help="what-if: loss limit as % of capital (0 = shipped default, fixed -3.5L)")
     args = ap.parse_args()
     fills = read_tradebook(Path(args.tradebook))
     if args.qty_scale != 1.0:
@@ -326,12 +326,14 @@ def main() -> None:
     percents = RulePercents()
     from dataclasses import replace as _replace
     if args.no_loss_limit:
-        percents = _replace(percents, loss_limit_pct=1e6, loss_warn1_pct=1e6, loss_warn2_pct=1e6)
+        percents = _replace(percents, loss_limit_pct=1e6, loss_warn1_pct=1e6, loss_warn2_pct=1e6,
+                            loss_limit_rs=0, loss_warn1_rs=0, loss_warn2_rs=0)
     if args.max_trades:
         percents = _replace(percents, max_trades=args.max_trades, reentry_floor_step=50_000.0)
     if args.loss_limit_pct:
         percents = _replace(percents, loss_limit_pct=args.loss_limit_pct, loss_warn1_pct=args.loss_limit_pct / 2,
-                            loss_warn2_pct=args.loss_limit_pct * 0.75, reentry_floor_step=50_000.0)
+                            loss_warn2_pct=args.loss_limit_pct * 0.75, reentry_floor_step=50_000.0,
+                            loss_limit_rs=0, loss_warn1_rs=0, loss_warn2_rs=0)
     days = replay(fills, args.capital, percents=percents, archive=Path(args.archive) if args.archive else None)
     print(f"{'date':<12}{'fills':>6}{'trades':>7}{'actual':>12}{'guardian':>12}  exits")
     tot_a = tot_g = 0

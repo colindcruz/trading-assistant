@@ -69,6 +69,11 @@ class RulePercents:
     loss_limit_pct: float = 10.0
     loss_warn1_pct: float = 5.0
     loss_warn2_pct: float = 7.5
+    # Fixed rupee loss figures (decided 2026-11-28: -3.5L limit, warnings -1.5L / -2.5L whatever the
+    # capital). A figure > 0 replaces its percentage above; 0 falls back to the percentage.
+    loss_limit_rs: float = 350_000.0
+    loss_warn1_rs: float = 150_000.0
+    loss_warn2_rs: float = 250_000.0
     lock_arm_pct: float = 12.5
     lock_floor_pct: float = 8.33
     trail_start_pct: float = 15.6
@@ -86,6 +91,9 @@ class RulePercents:
             loss_limit_pct=_env_float("LOSS_LIMIT_PCT", cls.loss_limit_pct),
             loss_warn1_pct=_env_float("LOSS_WARN1_PCT", cls.loss_warn1_pct),
             loss_warn2_pct=_env_float("LOSS_WARN2_PCT", cls.loss_warn2_pct),
+            loss_limit_rs=_env_float("LOSS_LIMIT_RS", cls.loss_limit_rs),
+            loss_warn1_rs=_env_float("LOSS_WARN1_RS", cls.loss_warn1_rs),
+            loss_warn2_rs=_env_float("LOSS_WARN2_RS", cls.loss_warn2_rs),
             lock_arm_pct=_env_float("LOCK_ARM_PCT", cls.lock_arm_pct),
             lock_floor_pct=_env_float("LOCK_FLOOR_PCT", cls.lock_floor_pct),
             trail_start_pct=_env_float("TRAIL_START_PCT", cls.trail_start_pct),
@@ -121,12 +129,14 @@ class Thresholds:
 
     @classmethod
     def from_capital(cls, capital: float, p: RulePercents) -> "Thresholds":
-        loss_limit = round(capital * p.loss_limit_pct / 100)
+        def loss(rs: float, pct: float) -> float:
+            return round(rs) if rs > 0 else round(capital * pct / 100)
+
         return cls(
             capital=capital,
-            loss_limit=loss_limit,
-            loss_warn1=round(capital * p.loss_warn1_pct / 100),
-            loss_warn2=round(capital * p.loss_warn2_pct / 100),
+            loss_limit=loss(p.loss_limit_rs, p.loss_limit_pct),
+            loss_warn1=loss(p.loss_warn1_rs, p.loss_warn1_pct),
+            loss_warn2=loss(p.loss_warn2_rs, p.loss_warn2_pct),
             lock_arm=round(capital * p.lock_arm_pct / 100),
             lock_floor=round(capital * p.lock_floor_pct / 100),
             trail_start=round(capital * p.trail_start_pct / 100),
@@ -269,4 +279,10 @@ class Settings:
             problems.append("STOP_EXITS must be log or live")
         if self.percents.lock_floor_pct >= self.percents.lock_arm_pct:
             problems.append("LOCK_FLOOR_PCT must be below LOCK_ARM_PCT")
+        p = self.percents
+        if min(p.loss_limit_rs, p.loss_warn1_rs, p.loss_warn2_rs) < 0:
+            problems.append("LOSS_*_RS must be 0 (use the percentage) or a positive rupee figure")
+        th = Thresholds.from_capital(20_00_000, p)   # any capital: checks the order of the loss figures
+        if not th.loss_warn1 < th.loss_warn2 < th.loss_limit:
+            problems.append("Loss figures must be warn1 < warn2 < limit (LOSS_WARN1 / LOSS_WARN2 / LOSS_LIMIT)")
         return problems

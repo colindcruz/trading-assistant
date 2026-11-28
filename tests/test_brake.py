@@ -28,7 +28,7 @@ def test_a_missing_record_counts_from_the_first_day_on():
 def test_levels_and_halving():
     assert [brake.level(n) for n in (0, 1, 2, 3, 4)] == ["off", "off", "half", "week_over", "week_over"]
     th = brake.halve(Thresholds.from_capital(20_00_000, RulePercents()))
-    assert (th.loss_limit, th.loss_warn1, th.loss_warn2) == (100_000, 50_000, 75_000)
+    assert (th.loss_limit, th.loss_warn1, th.loss_warn2) == (175_000, 75_000, 125_000)   # fixed -3.5L halved
     assert (th.lock_arm, th.lock_floor, th.trail_start, th.trail_distance) == (125_000, 83_300, 156_000, 42_500)
     assert th.reentry_floor_step == 25_000 and th.max_trades == 0 and th.cooldown_minutes == 3
 

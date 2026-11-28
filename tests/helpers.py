@@ -9,9 +9,11 @@ from ta.clock import IST
 from ta.config import ChargeRates, RulePercents, Settings, Thresholds
 
 
-# Round numbers for the rule-mechanics tests (lock +2L / floor +1.334L / trail from +2.5L / 68k, cap 4).
-# The shipped defaults (no cap, lock at 12.5%) are tested separately in test_rules.py.
-RULE_TEST_PERCENTS = RulePercents(lock_arm_pct=10.0, lock_floor_pct=6.67, trail_start_pct=12.5,
+# Round numbers for the rule-mechanics tests (loss -2L / warn -1L / -1.5L from the percentages,
+# lock +2L / floor +1.334L / trail from +2.5L / 68k, cap 4).
+# The shipped defaults (fixed -3.5L loss, no cap, lock at 12.5%) are tested separately in test_rules.py.
+RULE_TEST_PERCENTS = RulePercents(loss_limit_rs=0, loss_warn1_rs=0, loss_warn2_rs=0,
+                                  lock_arm_pct=10.0, lock_floor_pct=6.67, trail_start_pct=12.5,
                                   trail_distance_pct=3.4, max_trades=4)
 
 

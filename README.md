@@ -10,8 +10,8 @@ Spec and decisions: https://claude.ai/artifact/6LngquB8RRehHFjzsQX8Hb
 
 | Rule | At ₹20L capital |
 |---|---|
-| Loss warnings | −₹1L, −₹1.5L (alerts) |
-| Loss limit | −₹2L: exit all, lockout for the day |
+| Loss warnings | −₹1.5L, −₹2.5L (alerts; fixed rupees at any capital) |
+| Loss limit | −₹3.5L (fixed rupees): exit all, lockout for the day |
 | Profit lock | arms at +₹2L with a floor at +₹1.33L; from a +₹2.5L peak the floor trails ₹68k below the peak, never down |
 | Lock exit | net at the floor: exit all, 3-minute cool-down, then re-entry allowed with the floor ₹50k lower |
 | Trade cap | 4 trades; a 5th is squared off; when the 4th closes, lockout |
