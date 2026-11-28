@@ -69,11 +69,11 @@ class RulePercents:
     loss_limit_pct: float = 10.0
     loss_warn1_pct: float = 5.0
     loss_warn2_pct: float = 7.5
-    # Fixed rupee loss figures (decided 2026-11-28: -3.5L limit, warnings -1.5L / -2.5L whatever the
+    # Fixed rupee loss figures (decided 2026-11-28: -5L limit, warnings -2.5L / -4L whatever the
     # capital). A figure > 0 replaces its percentage above; 0 falls back to the percentage.
-    loss_limit_rs: float = 350_000.0
-    loss_warn1_rs: float = 150_000.0
-    loss_warn2_rs: float = 250_000.0
+    loss_limit_rs: float = 500_000.0
+    loss_warn1_rs: float = 250_000.0
+    loss_warn2_rs: float = 400_000.0
     lock_arm_pct: float = 12.5
     lock_floor_pct: float = 8.33
     trail_start_pct: float = 15.6

@@ -318,7 +318,7 @@ def main() -> None:
     ap.add_argument("--no-loss-limit", action="store_true", help="what-if: profit lock, trade cap and time rules only")
     ap.add_argument("--qty-scale", type=float, default=1.0, help="what-if: scale every fill's quantity (0.5, 0.25)")
     ap.add_argument("--max-trades", type=int, default=0, help="what-if: override the trade cap (0 = spec default 4)")
-    ap.add_argument("--loss-limit-pct", type=float, default=0, help="what-if: loss limit as % of capital (0 = shipped default, fixed -3.5L)")
+    ap.add_argument("--loss-limit-pct", type=float, default=0, help="what-if: loss limit as % of capital (0 = shipped default, fixed -5L)")
     args = ap.parse_args()
     fills = read_tradebook(Path(args.tradebook))
     if args.qty_scale != 1.0:
