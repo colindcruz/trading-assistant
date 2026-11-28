@@ -179,7 +179,8 @@ class Settings:
     urgent_after_seconds: float
     order_gap_seconds: float           # pacing between orders (5/s)
     market_protection: int             # for the MARKET fallback only
-    skip_below_price: float            # 0 = never skip; else positions with LTP below this are left alone (alert says so)
+    skip_below_price: float            # hedges: bought options with LTP below this (₹10) are never sold, get no stop,
+                                       # and alone never trigger an exit; their P&L still counts. 0 = off
     freeze_qty: dict[str, int]
     cancel_wait_seconds: float
 
@@ -234,7 +235,7 @@ class Settings:
             urgent_after_seconds=_env_float("URGENT_AFTER_SECONDS", 30.0),
             order_gap_seconds=_env_float("ORDER_GAP_SECONDS", 0.2),
             market_protection=_env_int("MARKET_PROTECTION", -1),
-            skip_below_price=_env_float("SKIP_BELOW_PRICE", 0.0),
+            skip_below_price=_env_float("SKIP_BELOW_PRICE", 10.0),
             freeze_qty={
                 # NIFTY 3,510 (54 lots of 65): NSE circular FAOP/76693, effective 2026-10-05.
                 # SENSEX 1,000 (50 lots of 20): BSE single-order limit since 2023-12-04,

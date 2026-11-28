@@ -146,7 +146,46 @@ def test_skip_below_price_is_explicit_and_reported():
     b.add_position(NIFTY, 65, 2.0, last_price=2.0)
     eng, _, _ = engine(b, skip_below_price=5.0)
     r = eng.exit_all("eod")
-    assert r.nothing_to_do and r.skipped and "below 5.0" in r.skipped[0] and b.placed == []
+    assert r.nothing_to_do and r.skipped and "below 5" in r.skipped[0] and b.placed == []
+
+
+def test_hedges_under_10_are_never_sold_even_on_the_re_read_and_re_send():
+    """2026-11-28: the cheap-row filter used to apply only to the first read; the re-read just
+    before placing (and the re-send of a rejected order) would still have sold the hedge."""
+    calls = {"n": 0}
+
+    def mode(o):
+        calls["n"] += 1
+        return "reject" if calls["n"] == 1 else "immediate"
+
+    b = FakeBroker(fill_mode=mode)
+    b.add_position(NIFTY, 650, 100.0, last_price=100.0)
+    b.add_position(NIFTY2, 1300, 6.0, last_price=7.5)          # the hedge
+    eng, _, _ = engine(b, skip_below_price=10.0)
+    r = eng.exit_all("loss limit")
+    assert {o["tradingsymbol"] for o in b.placed} == {NIFTY["tradingsymbol"]} and len(b.placed) == 2
+    assert r.flat and r.skipped and "hedge" in r.skipped[0]
+    assert b.positions[1]["quantity"] == 1300
+    assert eng.square_off("NFO:NIFTY26N0524800PE:MIS", "lockout").nothing_to_do
+
+
+def test_a_position_dipping_under_10_mid_sweep_is_still_watched():
+    b = FakeBroker(fill_mode="never", bids={"NFO:NIFTY26N0525000CE": 11.0})
+    b.add_position(NIFTY, 650, 30.0, last_price=11.0)
+    clock = Clock()
+    eng, _, _ = engine(b, clock, skip_below_price=10.0)
+    orig = b.positions_net
+
+    def dipping():
+        rows = orig()
+        if b.placed:
+            for p in rows:
+                p["last_price"] = 9.0
+        return rows
+
+    b.positions_net = dipping
+    r = eng.exit_all("loss limit")
+    assert len(b.placed) == 1 and not r.flat                    # not mistaken for flat (or for a hedge)
 
 
 def test_own_resting_sell_caps_quantity():

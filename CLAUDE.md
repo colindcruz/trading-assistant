@@ -33,6 +33,8 @@ NIFTY/SENSEX options and places real exit orders. Replaces `pnl-monitor` (and
 - Exception: the loss limit and warnings are fixed rupees (`LOSS_*_RS`, decided 2026-11-28):
   -5L limit, warnings -2.5L / -4L, halved by the weekly brake (was -3.5L earlier the same day; the
   November replay had -3.5L firing early on recovery days at current size). 0 falls back to the percentage.
+- Hedges: bought options with LTP under ₹10 (`SKIP_BELOW_PRICE`, decided 2026-11-28) are never sold
+  by any exit, get no stop, and alone never trigger an exit; their P&L still counts in net.
 - No daily trade cap (`MAX_TRADES=0`, decided 2026-10-31); the loss limit ends the day.
   Positions squared off on sight (lockout, cool-down) are void trades and are not counted.
 - Modes: `/dryrun`; `/live <rule>` (e.g. `/live lock`) makes only that rule's exits real while the

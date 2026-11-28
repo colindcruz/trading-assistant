@@ -495,6 +495,17 @@ class Service:
                 self.dirty = True
 
     # ================================================================ rules
+    def _hedge(self, exchange: str, symbol: str, fallback: float = 0.0) -> bool:
+        """A bought option under SKIP_BELOW_PRICE (₹10) is a hedge: the TA never sells it, never
+        arms a stop on it, and it alone never triggers an exit. Its P&L still counts in net."""
+        thr = self.s.skip_below_price
+        with self.ltp_lock:
+            price = self.ltp.get(f"{exchange}:{symbol}") or fallback
+        return 0 < thr and 0 < price < thr
+
+    def _hedge_row(self, r: dict) -> bool:
+        return self._hedge(r["exchange"], r["tradingsymbol"], r.get("last_price") or 0.0)
+
     def _ltp_by_key(self) -> dict[str, float]:
         with self.ltp_lock:
             return dict(self.ltp)
@@ -506,7 +517,7 @@ class Service:
         if self.state is None or self.ledger is None:
             return
         net = self.net_pnl()
-        has_open = bool(self.rows)
+        has_open = any(not self._hedge_row(r) for r in self.rows)   # hedges alone never trigger an exit
         for event in rules.evaluate(self.state, net, now, has_open, self.s.exit_all_time):
             self._act(event, now)
 
@@ -540,6 +551,12 @@ class Service:
                 self._start_sweep(lambda: engine.exit_all(event.reason), event.reason)
                 text += "\nExit orders going out."
         elif event.square_off:
+            ex, sym = event.square_off.split(":")[:2]
+            if self._hedge(ex, sym):
+                self.allowed_keys.add(event.square_off)
+                st.notes.append(f"{now:%H:%M:%S} hedge {sym} bought during {event.reason}: left alone")
+                log.info("Hedge %s bought during %s: not squared off", sym, event.reason)
+                return
             if st.killed:
                 text += "\nKILLED: not squaring off."
             elif st.pause_squareoff:
@@ -571,7 +588,7 @@ class Service:
         reason = st.blocked_reason(now, self.s.no_new_time)
         if reason is None:
             return
-        offenders = [r for r in self.rows if r["key"] not in self.allowed_keys]
+        offenders = [r for r in self.rows if r["key"] not in self.allowed_keys and not self._hedge_row(r)]
         if not offenders:
             return
         names = ", ".join(f"{r['tradingsymbol']} x{r['quantity']}" for r in offenders)
@@ -647,8 +664,8 @@ class Service:
             if ev.trade_no in st.void_trades or same_trade or (t is not None and self.replaying):
                 return
             meta = self.instruments.get((fill.exchange, fill.tradingsymbol))
-            if meta is None or c is None:
-                return
+            if meta is None or c is None or 0 < fill.price < self.s.skip_below_price:
+                return                                # a hedge (bought under ₹10) gets no stop
             events = stops.open_trade(st.stops, ev.key, fill.tradingsymbol, meta["index"], c.qty, fill.price,
                                       self.s.stop_ladder, f"{fill.ts:%H:%M:%S}")
             st.stops[ev.key]["trade_no"] = ev.trade_no
@@ -754,6 +771,8 @@ class Service:
             c = lg.contracts.get(k)
             if k in st.stops or (c is not None and c.trade_no in st.void_trades):
                 continue
+            if self._hedge_row(r) or (c is not None and 0 < c.avg_cost < self.s.skip_below_price):
+                continue                              # hedges carry no stop by design
             first = self.unprotected_since.setdefault(k, self.clock())
             if self.clock() - first > 3 and k not in self.unprotected_alerted:
                 self.unprotected_alerted.add(k)

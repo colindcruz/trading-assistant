@@ -191,6 +191,42 @@ def test_pause_auto_exit_and_kill_stop_orders_but_keep_alerts(tmp_path):
     assert svc.state.killed
 
 
+def test_hedges_are_left_alone_by_the_lockout_poll_stops_and_unprotected_alarm(tmp_path):
+    b = FakeBroker()
+    svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 10, 0), skip_below_price=10.0)
+    svc.tick()
+    svc.on_order_update(order_update(NIFTY2, 1300, 6.0, oid="h1"))        # hedge bought at 6
+    b.add_position(NIFTY2, 1300, 6.0, last_price=6.0)
+    advance(svc, holder, clock, ticks=5)
+    assert svc.state.stops == {} and not any("UNPROTECTED" in t or "Stop armed" in t for t in tg.sent)
+    svc.handle_command("/exitall", holder["now"])
+    advance(svc, holder, clock, ticks=5)
+    assert svc.state.lockout and not [o for o in svc.state.orders if o["action"] == "place"]
+    assert not any("Open during" in t for t in tg.sent)
+    svc.on_order_update(order_update(NIFTY2, 1300, 5.0, oid="h2"))        # another hedge during the lockout
+    b.positions[0]["quantity"] = 2600
+    advance(svc, holder, clock, ticks=3)
+    assert not [o for o in svc.state.orders if o["action"] == "place"]
+    assert any("hedge" in n and "left alone" in n for n in svc.state.notes)
+
+
+def test_hedges_alone_do_not_trigger_the_profit_lock_exit(tmp_path):
+    b = FakeBroker()
+    svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 10, 0), skip_below_price=10.0)
+    svc.tick()
+    svc.on_order_update(order_update(NIFTY, 6500, 100.0))
+    svc.on_order_update(order_update(NIFTY, 6500, 150.0, side="SELL", oid="k2"))   # +3.25L booked: lock armed
+    svc.on_order_update(order_update(NIFTY2, 13000, 8.0, oid="h1"))
+    b.add_position(NIFTY2, 13000, 8.0, last_price=8.0)
+    advance(svc, holder, clock, ticks=2)
+    assert svc.state.lock_armed
+    svc.ltp["NFO:NIFTY26N0524800PE"] = 1.0                                    # hedge drops 91k: under the floor
+    advance(svc, holder, clock, ticks=3)
+    assert svc.net_pnl() <= svc.state.floor
+    assert not any(e for e in svc.state.notes if "would exit" in e) and not svc.state.dry_exits
+    assert not svc.state.in_cooldown(holder["now"])
+
+
 def test_lockout_poll_squares_off_new_position_and_pause_squareoff_stops_it(tmp_path):
     b = FakeBroker()
     svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 10, 0))

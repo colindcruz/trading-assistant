@@ -11,7 +11,8 @@ The exit-all sweep. Spec "Order execution and safety":
 
 Modelled on trading-dashboard/exit_service.py (cancel-then-sell, pacing, tags, order
 tracking) and zerodha-pnl-monitor's cool-off guard (one sweep at a time). What it will
-never do: BUY (shorts are out of scope and are only reported), send a second SELL for a
+never do: BUY (shorts are out of scope and are only reported), sell a hedge (LTP under
+SKIP_BELOW_PRICE, ₹10), send a second SELL for a
 position that already has one of this sweep's orders live, or send a raw MARKET order.
 
 On 2026-09-09 the old monitor's two enforcement paths sold the same put twice, two
@@ -91,12 +92,26 @@ class ExitEngine:
         self._last_order_at = 0.0
         self._sweep_no = 0
         self._shorts_reported: set[str] = set()
+        self._hedges: set[str] = set()        # this sweep's: decided at its start (one sweep at a time)
+        self._seen: set[str] = set()
 
     # ------------------------------------------------------------ reads
     def long_rows(self, net: list[dict] | None = None) -> tuple[list[dict], list[dict]]:
         """(long NIFTY/SENSEX option rows, short rows)."""
         rows, _unknown = select_index_options(net if net is not None else self.broker.positions_net(), self.instruments)
         return [r for r in rows if r["side"] == LONG], [r for r in rows if r["side"] == SHORT]
+
+    def is_hedge(self, row: dict) -> bool:
+        """A bought option under SKIP_BELOW_PRICE (default ₹10) is a hedge: never sold by the TA.
+        Judged on the row's last price, so a hedge that rallies above it becomes sellable."""
+        return 0 < self.s.skip_below_price and 0 < row.get("last_price", 0) < self.s.skip_below_price
+
+    def _pick(self, longs: list[dict], keys: set[str] | None) -> list[dict]:
+        """The rows this sweep may sell: its keys (all, for exit-all), minus the hedges decided at
+        its start. A row that first appears mid-sweep is judged on its price then. A row being sold
+        stays in even if its price dips under the line, so the sweep keeps watching its orders."""
+        return [r for r in longs if (keys is None or r["key"] in keys) and r["key"] not in self._hedges
+                and (r["key"] in self._seen or not self.is_hedge(r))]
 
     # ------------------------------------------------------------ public entry points
     def exit_all(self, reason: str) -> SweepResult:
@@ -133,10 +148,15 @@ class ExitEngine:
         result.shorts = [r["tradingsymbol"] for r in shorts]
         if keys is not None:
             longs = [r for r in longs if r["key"] in keys]
-        if self.s.skip_below_price > 0:
-            cheap = [r for r in longs if r["last_price"] < self.s.skip_below_price]
-            result.skipped = [f"{r['tradingsymbol']} (LTP {r['last_price']} below {self.s.skip_below_price})" for r in cheap]
-            longs = [r for r in longs if r["last_price"] >= self.s.skip_below_price]
+        # hedges (LTP below SKIP_BELOW_PRICE) are decided once, here, and left out of every later
+        # re-read of this sweep, so the place, re-price and re-send steps never sell them either
+        hedges = {r["key"] for r in longs if self.is_hedge(r)}
+        result.skipped = [f"{r['tradingsymbol']} (hedge, LTP {r['last_price']:g} below {self.s.skip_below_price:g})"
+                          for r in longs if r["key"] in hedges]
+        if hedges:
+            log.info("Exit sweep %s leaves hedges alone: %s", tag_base, ", ".join(result.skipped))
+        self._hedges, self._seen = hedges, {r["key"] for r in longs}
+        longs = self._pick(longs, keys)
         if not longs:
             result.nothing_to_do = True
             result.elapsed = self.clock() - t0
@@ -151,8 +171,7 @@ class ExitEngine:
         net = self.broker.positions_net()
         orders = self.broker.orders()
         longs, _ = self.long_rows(net)
-        if keys is not None:
-            longs = [r for r in longs if r["key"] in keys]
+        longs = self._pick(longs, keys)
         tracked: dict[str, dict] = {}
         part = 0
         for row in longs:
@@ -282,8 +301,7 @@ class ExitEngine:
                 log.error("Read failed during sweep: %s", exc)
                 continue
             longs, _ = self.long_rows(net)
-            if keys is not None:
-                longs = [r for r in longs if r["key"] in keys]
+            longs = self._pick(longs, keys)
             open_keys = {r["key"] for r in longs}
             # update tracked orders from the order book
             for oid, info in tracked.items():
