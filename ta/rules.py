@@ -80,6 +80,8 @@ class DayState:
     brake: str = "off"                                      # weekly brake for today: off | half | week_over (brake.py)
     brake_days: int = 0                                     # max-loss days earlier this week, counted at setup
     stop_log: list[dict] = field(default_factory=list)      # closed trades: entry, each ladder's exit, actual exit
+    dry_exits: list[dict] = field(default_factory=list)     # dry-run: what each simulated exit would have done (books untouched)
+    reconcile: dict = field(default_factory=dict)           # TA gross vs Kite's positions P&L: last/max gap, alerts
 
     # ------------------------------------------------------------ persistence
     def to_dict(self) -> dict:

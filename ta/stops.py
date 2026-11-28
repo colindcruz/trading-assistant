@@ -69,8 +69,15 @@ def open_trade(stops: dict, key: str, symbol: str, index: str, qty: int, price: 
                       ladder=active, price=stop)]
 
 
+ADD_ALERT_GROWTH = 1.5   # after the first add alert, alert again only once the position is 1.5x what it was
+
+
 def add_to_trade(stops: dict, key: str, qty: int, avg: float) -> list[StopEvent]:
-    """The position grew (an add). Ratchet every ladder to max(stop, new average - 1R)."""
+    """The position grew (an add). Ratchet every ladder to max(stop, new average - 1R).
+
+    Alerts on the first add of a trade, then only when the position has grown another 50%
+    since the last add alert. Every partial fill of a big buy is an add; alerting each one
+    sent up to 1,571 URGENT messages a day in November 2026."""
     t = stops.get(key)
     if t is None:
         return []
@@ -80,6 +87,10 @@ def add_to_trade(stops: dict, key: str, qty: int, avg: float) -> list[StopEvent]
         if lad["hit_at"] is None:
             lad["stop"] = _round(max(lad["stop"], avg - t["r"]))
     stop = t["ladders"][t["active"]]["stop"]
+    alerted_at = t.get("add_alert_qty")
+    if alerted_at is not None and qty < alerted_at * ADD_ALERT_GROWTH:
+        return []
+    t["add_alert_qty"] = qty
     t["last_alerted_stop"] = stop
     risk = qty * (avg - stop)
     return [StopEvent("ADD_DETECTED", key,

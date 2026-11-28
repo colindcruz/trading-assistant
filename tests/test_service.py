@@ -90,7 +90,7 @@ def test_live_and_dryrun_only_before_open(tmp_path):
     assert "only accepted before" in svc.handle_command("/dryrun", holder["now"]) and svc.store.mode == "live"
 
 
-def test_dry_run_loss_limit_exit_sweeps_and_books_fills(tmp_path):
+def test_dry_run_loss_limit_exit_is_simulated_and_the_books_stay_real(tmp_path):
     b = FakeBroker(bids={"NFO:NIFTY26N0525000CE": 70.0})
     svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 10, 0))
     svc.tick()
@@ -102,14 +102,62 @@ def test_dry_run_loss_limit_exit_sweeps_and_books_fills(tmp_path):
     advance(svc, holder, clock)
     st = svc.state
     assert st.lockout and st.lockout_reason == "loss limit"
-    assert any("LOSS LIMIT" in t for t in tg.sent)
-    # the dry-run broker "sold" it: a DRY order is recorded, the ledger shows the sale, positions flat
+    assert any("LOSS LIMIT" in t and "DRY RUN: exit simulated" in t for t in tg.sent)
+    # the sweep is simulated and logged (DRY orders, freeze-sized), nothing reaches the broker ...
     placed = [o for o in st.orders if o["action"] == "place"]
-    assert placed and placed[0]["order_id"].startswith("DRY") and placed[0]["qty"] == 3510
-    assert b.placed == []                       # nothing reached the real broker
-    assert svc.ledger.quantities() == {}
+    assert [o["qty"] for o in placed] == [3510, 2990] and all(o["order_id"].startswith("DRY") for o in placed)
+    assert b.placed == []
+    # ... and the books still hold the real, open position: no simulated sale is booked
+    assert svc.ledger.quantities() == {"NFO:NIFTY26N0525000CE:MIS": 6500}
+    assert svc.ledger.trades_closed == 0 and svc.ledger.booked == 0
+    assert [r["quantity"] for r in svc.rows] == [6500]
+    d = st.dry_exits[0]
+    assert d["reason"] == "loss limit" and d["qty"] == 6500 and d["net_at"] < -200_000
+    # the lockout poll leaves the still-open real position alone: no second, third ... simulated sweep
+    advance(svc, holder, clock, ticks=5)
+    assert len([o for o in st.orders if o["action"] == "place"]) == 2 and not st.void_trades
+
+
+def test_dry_run_exit_then_real_sale_is_counted_once(tmp_path):
+    """The November bug: a simulated exit was booked as a sale, then the trader's real sale
+    was booked again, leaving a phantom short and a net lakhs away from Kite's."""
+    b = FakeBroker(bids={"NFO:NIFTY26N0525000CE": 70.0})
+    svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 10, 0))
+    svc.tick()
+    svc.on_order_update(order_update(NIFTY, 6500, 100.0))
+    b.add_position(NIFTY, 6500, 100.0, last_price=70.0)
+    advance(svc, holder, clock)
+    svc.ltp["NFO:NIFTY26N0525000CE"] = 68.0
+    advance(svc, holder, clock)
+    assert svc.state.dry_exits
+    # the trader sells for real at 75, later than the simulated exit
+    svc.on_order_update(order_update(NIFTY, 6500, 75.0, side="SELL", oid="real-sell"))
+    b.positions[0]["quantity"] = 0
+    advance(svc, holder, clock, ticks=2)
+    assert svc.ledger.quantities() == {}                       # flat, not short 6500
+    assert svc.ledger.booked == 6500 * (75.0 - 100.0)          # -1.625L, counted once
     assert svc.ledger.trades_closed == 1
-    assert any("FLAT" in t for t in tg.sent)
+
+
+def test_dry_run_rebuy_after_a_simulated_exit_is_seen(tmp_path):
+    """The dry-run broker used to subtract its simulated sales from every positions read for
+    the rest of the day, which hid a real re-buy of the same contract."""
+    b = FakeBroker(bids={"NFO:NIFTY26N0525000CE": 70.0})
+    svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 10, 0))
+    svc.tick()
+    svc.on_order_update(order_update(NIFTY, 6500, 100.0))
+    b.add_position(NIFTY, 6500, 100.0, last_price=70.0)
+    advance(svc, holder, clock)
+    svc.ltp["NFO:NIFTY26N0525000CE"] = 68.0
+    advance(svc, holder, clock)
+    svc.on_order_update(order_update(NIFTY, 6500, 75.0, side="SELL", oid="real-sell"))
+    b.positions[0]["quantity"] = 0
+    advance(svc, holder, clock)
+    svc.on_order_update(order_update(NIFTY, 1300, 76.0, oid="rebuy"))
+    b.positions[0]["quantity"] = 1300
+    advance(svc, holder, clock)
+    assert [r["quantity"] for r in svc.rows] == [1300]
+    assert svc.ledger.quantities() == {"NFO:NIFTY26N0525000CE:MIS": 1300}
 
 
 def test_live_mode_sends_real_orders(tmp_path):
@@ -154,7 +202,10 @@ def test_lockout_poll_squares_off_new_position_and_pause_squareoff_stops_it(tmp_
     advance(svc, holder, clock, ticks=2)
     placed = [o for o in svc.state.orders if o["action"] == "place"]
     assert placed and placed[-1]["symbol"] == NIFTY2["tradingsymbol"] and placed[-1]["qty"] == 130
-    assert any("Squaring off" in t for t in tg.sent)
+    assert any("DRY RUN: square-off simulated" in t for t in tg.sent)
+    # simulated once; the real position stays open and is not "sold" again on every poll
+    advance(svc, holder, clock, ticks=4)
+    assert len([o for o in svc.state.orders if o["action"] == "place"]) == len(placed)
     # now pause square-off: a new position is only reported
     svc.handle_command("/pause_squareoff", holder["now"])
     before = len([o for o in svc.state.orders if o["action"] == "place"])
@@ -212,10 +263,12 @@ def test_eod_exit_and_summary(tmp_path):
     b.add_position(NIFTY, 65, 100.0, last_price=102.0)
     advance(svc, holder, clock, seconds=60, ticks=2)   # 15:07
     assert svc.state.lockout and svc.state.lockout_reason == "end of day"
-    assert svc.ledger.quantities() == {}
+    assert [o["qty"] for o in svc.state.orders if o["action"] == "place"] == [65]   # simulated
+    assert svc.ledger.quantities() == {"NFO:NIFTY26N0525000CE:MIS": 65}            # the real one is still open
     holder["now"] = ist(2026, 11, 2, 15, 31)
     svc.tick()
-    assert svc.state.summary_sent and any("End of day" in t for t in tg.sent)
+    summary = next(t for t in tg.sent if "End of day" in t)
+    assert "Dry-run: first exit" in summary and "(end of day)" in summary
 
 
 def test_weekend_does_nothing(tmp_path):

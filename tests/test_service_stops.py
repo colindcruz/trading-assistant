@@ -126,3 +126,18 @@ def test_status_lists_stops_and_summary_compares(tmp_path):
     holder["now"] = ist(2026, 11, 2, 15, 31)
     svc.tick()
     assert any("Stops on 1 trades (gross): v1 ₹26,000, wide ₹26,000; actual ₹26,000" in t for t in tg.sent)
+
+
+def test_add_alerts_are_limited_while_a_big_buy_fills_in_pieces(tmp_path):
+    svc, tg, b, holder, clock = start(tmp_path)
+    buy(svc, b, NIFTY, 65, 200.0, oid="o1")
+    advance(svc, holder, clock)
+    for i in range(2, 60):                                  # 58 more partial fills, 1 s apart
+        svc.on_order_update(order_update(NIFTY, 65, 200.0, oid=f"o{i}"))
+        advance(svc, holder, clock, seconds=1.0)
+    assert sum("Add detected" in t for t in tg.sent) == 1   # one in the first two minutes
+    assert sum("Add detected" in n for n in svc.state.notes) >= 1   # the rest are kept in the day record
+    clock.t += 130
+    svc.on_order_update(order_update(NIFTY, 3900, 200.0, oid="big"))
+    advance(svc, holder, clock)
+    assert sum("Add detected" in t for t in tg.sent) == 2

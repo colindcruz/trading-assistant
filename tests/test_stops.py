@@ -65,11 +65,19 @@ def test_add_ratchets_to_new_average_minus_1R_and_never_lowers():
     ev = S.add_to_trade(book, KEY, 2600, 215.0)                              # added at 230
     assert kinds(ev) == ["ADD_DETECTED"] and S.active_stop(book, KEY) == 195.0
     assert "risk ₹52,000" in ev[0].message and ev[0].urgent
-    S.add_to_trade(book, KEY, 3900, 200.0)                                   # averaging down
+    assert kinds(S.add_to_trade(book, KEY, 3900, 200.0)) == ["ADD_DETECTED"]  # averaging down; 1.5x the last alert
     assert S.active_stop(book, KEY) == 195.0                                 # does not move down
     # stages still count from the first fill (200): +1R at 220 moves nothing new (stop already 195 -> 200)
     S.on_price(book, KEY, 220.0, "t")
     assert S.active_stop(book, KEY) == 200.0
+
+
+def test_add_alerts_first_add_then_only_each_50_percent_growth():
+    book = {}
+    S.open_trade(book, KEY, "NIFTY26N0525000CE", "NIFTY", 1300, 200.0, "v1", "t")
+    fired = [q for q in range(1365, 6501, 65) if S.add_to_trade(book, KEY, q, 200.0)]   # 80 partial fills
+    assert fired == [1365, 2080, 3120, 4680]
+    assert book[KEY]["qty"] == 6500 and book[KEY]["adds"] == 80             # every add still applied
 
 
 def test_gap_through_the_stop_hits_at_the_sampled_price():

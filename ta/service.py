@@ -34,6 +34,7 @@ from .watchlist import SPOT_KEYS, near_money_tokens
 
 log = logging.getLogger("ta")
 
+ADD_ALERT_SECONDS = 120.0   # at most one "Add detected" alert per contract in this many seconds
 LIVE_RULE_NAMES = ("lock", "loss", "eod")   # rules that "/live <rule>" can make real while the rest stay dry-run
 
 
@@ -62,6 +63,7 @@ class Service:
         self.now_fn = now_fn
         self.clock = clock
         self.sleep = sleep
+        self.real = broker                          # positions polls and the Kite check always read this
         self.dry = DryRunBroker(broker, on_action=self._dry_action, clock=clock)
         self.broker = SwitchingBroker(broker, self.dry, lambda: self.store.mode)
         self.notifier = Notifier(telegram, is_muted=lambda: bool(self.state and self.state.pause_notifications), clock=clock)
@@ -87,6 +89,10 @@ class Service:
         self.stop_exit_requested: dict[str, float] = {}   # contract key -> clock() of the last stop-exit request
         self.unprotected_since: dict[str, float] = {}     # open contract key without a stop -> first seen
         self.unprotected_alerted: set[str] = set()
+        self.reconcile_since: float | None = None   # clock() when the TA-vs-Kite gap first went over the limit
+        self.reconcile_alerted = False
+        self.dry_squared: dict[str, tuple] = {}     # dry-run: contract key -> the blocked period it was simulated in
+        self.add_alert_at: dict[str, float] = {}    # contract key -> clock() of its last "Add detected" alert
 
         self.sweep_thread: threading.Thread | None = None
         self.allowed_keys: set[str] = set()         # positions allowed to stay open during a trade-cap lockout
@@ -186,6 +192,8 @@ class Service:
             if not self.instruments:
                 return
         self.dry.reset_day()
+        self.dry_squared = {}
+        self.reconcile_since, self.reconcile_alerted = None, False
         self.ledger = Ledger(self.s.charges)
         self.allowed_keys = set()
         self.order_filled_seen = {}
@@ -392,7 +400,7 @@ class Service:
             return
         self.last_positions_poll = self.clock()
         try:
-            net = self.broker.positions_net()
+            net = self.real.positions_net()   # the real account, in every mode (never the dry-run view)
         except Exception as exc:  # noqa: BLE001
             log.warning("positions() failed: %s", exc)
             return
@@ -407,8 +415,51 @@ class Service:
             for r in rows:
                 self.ltp.setdefault(f"{r['exchange']}:{r['tradingsymbol']}", r["last_price"])
         self._adopt_unknown_positions(now)
+        self._check_books_match_kite(net, now)
         self._enforce_lockout(now)
         self._check_unprotected(now)
+
+    def _check_books_match_kite(self, net: list[dict], now: datetime) -> None:
+        """The TA's gross P&L (booked + open, before charges) against the sum of Kite's own
+        `pnl` over the same NIFTY/SENSEX option rows, both marked at Kite's last_price so tick
+        timing cannot open a gap. A gap over RECONCILE_ALERT_RS for RECONCILE_AFTER_SECONDS is
+        one URGENT alert per episode: the rules are acting on the TA's number, not Kite's."""
+        st, lg = self.state, self.ledger
+        if st is None or lg is None or self.s.reconcile_alert_rs <= 0:
+            return
+        kite_rows = [p for p in net if (p.get("exchange"), p.get("tradingsymbol")) in self.instruments]
+        if not kite_rows or any(p.get("pnl") is None for p in kite_rows):
+            return                                   # nothing traded yet, or a read without P&L: nothing to compare
+        marks = {f"{p['exchange']}:{p['tradingsymbol']}": float(p.get("last_price") or 0) for p in kite_rows}
+        kite = sum(float(p["pnl"]) for p in kite_rows)
+        ta = lg.booked + lg.open_pnl({k: v for k, v in marks.items() if v > 0})
+        gap = ta - kite
+        rec = st.reconcile
+        rec.update(last_gap=round(gap), ta_gross=round(ta), kite_gross=round(kite), at=f"{now:%H:%M:%S}")
+        if abs(gap) > abs(rec.get("max_gap", 0)):
+            rec["max_gap"] = round(gap)
+        self.dirty = True
+        if abs(gap) <= self.s.reconcile_alert_rs:
+            if self.reconcile_alerted:
+                self.notifier.alert(f"Books match Kite again (gap {rupees(gap)}).")
+            self.reconcile_since, self.reconcile_alerted = None, False
+            return
+        if self.reconcile_since is None:
+            self.reconcile_since = self.clock()
+        if self.reconcile_alerted or self.clock() - self.reconcile_since < self.s.reconcile_after_seconds:
+            return
+        self.reconcile_alerted = True
+        rec["alerts"] = rec.get("alerts", 0) + 1
+        by_contract = {f"{p['exchange']}:{p['tradingsymbol']}": float(p["pnl"]) for p in kite_rows}
+        for c in lg.contracts.values():
+            k = c.instrument_key
+            mine = c.booked + (c.qty * (marks[k] - c.avg_cost) if c.qty and marks.get(k) else 0.0)
+            if abs(mine - by_contract.get(k, 0.0)) > 1:
+                log.warning("Books vs Kite %s: TA %.0f (qty %d), Kite %.0f", k, mine, c.qty, by_contract.get(k, 0.0))
+        log.warning("Books vs Kite: TA gross %.0f, Kite %.0f, gap %.0f", ta, kite, gap)
+        self.notifier.alert(f"BOOKS DON'T MATCH KITE: TA gross {rupees(ta)}, Kite {rupees(kite)}, gap {rupees(gap)} "
+                            f"for {int(self.clock() - self.reconcile_since)}s. The rules act on the TA's number; "
+                            f"check the log and Kite before trusting an exit.", urgent=True, kind="reconcile")
 
     def _refresh_watchlist(self, now: datetime) -> None:
         """Re-centre the near-the-money watchlist on spot, every watch_refresh_seconds.
@@ -478,6 +529,12 @@ class Service:
                 self.allowed_keys = {r["key"] for r in self.rows}
                 text += f"\nNot sold: only {', '.join(self.store.live_rules)} is live. Exit yourself."
                 st.notes.append(f"{now:%H:%M:%S} would exit all ({event.reason}); not a live rule")
+            elif self._simulated(engine):
+                # dry-run: the orders are simulated and logged; the real positions stay open, so they
+                # are the trader's from here (the lockout poll must not "sell" them again and again)
+                self.allowed_keys = {r["key"] for r in self.rows}
+                self._start_sweep(lambda: engine.exit_all(event.reason), event.reason)
+                text += "\nDRY RUN: exit simulated and logged, nothing sent. Your positions stay open."
             else:
                 self.allowed_keys = set()
                 self._start_sweep(lambda: engine.exit_all(event.reason), event.reason)
@@ -490,6 +547,17 @@ class Service:
             elif (engine := self._engine_for(event.reason)) is None:
                 text += f"\nNot sold: only {', '.join(self.store.live_rules)} is live."
                 st.notes.append(f"{now:%H:%M:%S} would square off {event.square_off} ({event.reason}); not a live rule")
+            elif self._simulated(engine):
+                # one simulated square-off per contract per blocked period; the real position stays open,
+                # so every further partial fill of the same buy would otherwise simulate (and alert) again
+                episode = (st.lockout, st.lockout_reason, st.cooldown_until)
+                self.allowed_keys.add(event.square_off)
+                if self.dry_squared.get(event.square_off) == episode:
+                    st.notes.append(f"{now:%H:%M:%S} would square off {event.square_off} again ({event.reason})")
+                    return
+                self.dry_squared[event.square_off] = episode
+                text += "\nDRY RUN: square-off simulated, not sold."
+                self._start_sweep(lambda: engine.square_off(event.square_off, event.reason, event.square_off_qty), event.reason)
             else:
                 self._start_sweep(lambda: engine.square_off(event.square_off, event.reason, event.square_off_qty), event.reason)
         self.notifier.alert(text, urgent=urgent, kind=event.kind if event.kind.endswith("SQUAREOFF") else None)
@@ -514,7 +582,13 @@ class Service:
             self.notifier.alert(f"Open during {reason}: {names}. Not sold: only {', '.join(self.store.live_rules)} is live.",
                                 urgent=True, kind="lockout_poll")
             return
-        self.notifier.alert(f"Open during {reason}: {names}. Squaring off.", urgent=True, kind="lockout_poll")
+        if self._simulated(engine):
+            # one simulated square-off for the log, then they are the trader's (the real ones stay open)
+            self.allowed_keys |= {r["key"] for r in offenders}
+            self.notifier.alert(f"Open during {reason}: {names}. DRY RUN: square-off simulated, not sold.",
+                                urgent=True, kind="lockout_poll")
+        else:
+            self.notifier.alert(f"Open during {reason}: {names}. Squaring off.", urgent=True, kind="lockout_poll")
         self._start_sweep(lambda: engine.exit_all(f"{reason} square-off") if len(offenders) == len(self.rows)
                           else self._square_off_many(engine, offenders, reason), reason)
 
@@ -549,6 +623,11 @@ class Service:
         if self.store.mode == "live" or not live_rules:
             return self.engine
         return self.live_engine if self.rule_of(reason) in live_rules else None
+
+    def _simulated(self, engine: ExitEngine | None) -> bool:
+        """True when `engine` will only simulate (plain dry-run): its orders are logged, its
+        fills never reach the books, and the real positions stay open."""
+        return engine is not None and engine is self.engine and self.store.mode != "live"
 
     def mode_label(self) -> str:
         if self.store.mode == "live":
@@ -616,6 +695,12 @@ class Service:
         if e.kind == "SHADOW_HIT":
             st.notes.append(f"{now:%H:%M:%S} {e.message}")
             return
+        if e.kind == "ADD_DETECTED":
+            # a big buy fills in dozens of pieces, each an add: one alert per contract per 2 minutes
+            if self.clock() - self.add_alert_at.get(e.key, -1e9) < ADD_ALERT_SECONDS:
+                st.notes.append(f"{now:%H:%M:%S} {e.message}")
+                return
+            self.add_alert_at[e.key] = self.clock()
         text = e.message
         if e.kind == "STOP_HIT":
             why_not = self._stops_act()
@@ -691,26 +776,40 @@ class Service:
                 self.notifier.alert(f"EXIT SWEEP FAILED ({reason}): {exc}. Exit manually.", urgent=True)
                 result = None
             finally:
+                self.dry.end_sweep()       # simulated sales stop counting: the real positions are still open
                 self.state.exiting = False
                 self.dirty = True
             if result is not None and not result.already_running and not result.nothing_to_do:
-                self._ingest_dry_fills(result)
+                self._record_dry_exit(result, reason)
                 self.notifier.alert(f"Exit ({reason}): {result.summary()}", urgent=not result.flat)
             self.last_positions_poll = 0.0   # poll right away
 
         self.sweep_thread = threading.Thread(target=run, name="sweep", daemon=True)
         self.sweep_thread.start()
 
-    def _ingest_dry_fills(self, result: SweepResult) -> None:
-        """Dry-run orders never reach Kite, so their fills never arrive on the socket."""
-        now = self.now_fn()
-        for o in result.placed:
-            if not str(o.get("order_id", "")).startswith("DRY"):
-                continue
-            fill = Fill(fill_id=f"{o['order_id']}:dry", order_id=o["order_id"], exchange=o["exchange"],
-                        tradingsymbol=o["symbol"], product=o["product"], side="SELL", quantity=int(o["qty"]),
-                        price=float(o.get("avg_price") or o["price"]), ts=now)
-            self._apply_fill(fill, now)
+    def _record_dry_exit(self, result: SweepResult, reason: str) -> None:
+        """Dry-run orders never reach Kite. Their fills are NOT booked: the books hold only the
+        real account's fills, so the net the rules act on is Kite's (until 2026-11-28 they were
+        booked, and every later real sale was counted twice). What the exit would have done is
+        recorded instead: the net when it fired and what the simulated limit prices gave up
+        against the last tick (the end-of-day summary reports both)."""
+        dry = [o for o in result.placed if str(o.get("order_id", "")).startswith("DRY")]
+        if not dry or self.state is None:
+            return
+        now, ltp = self.now_fn(), self._ltp_by_key()
+        given_up = 0.0
+        for o in dry:
+            px = float(o.get("avg_price") or o["price"])
+            mark = ltp.get(f"{o['exchange']}:{o['symbol']}")
+            if mark:
+                given_up += int(o["qty"]) * max(0.0, mark - px)
+        self.state.dry_exits.append({
+            "at": f"{now:%H:%M:%S}", "reason": reason, "net_at": round(self.net_pnl()),
+            "qty": sum(int(o["qty"]) for o in dry), "orders": len(dry),
+            "proceeds": round(sum(int(o["qty"]) * float(o.get("avg_price") or o["price"]) for o in dry)),
+            "given_up": round(given_up),
+        })
+        self.dirty = True
 
     def _engine_notify(self, text: str, urgent: bool = False) -> None:
         self.notifier.alert(text, urgent=urgent)
@@ -779,6 +878,12 @@ class Service:
             lines.append("Open: " + ", ".join(f"{r['tradingsymbol']} x{r['quantity']}" for r in self.rows))
         if self.shorts:
             lines.append("Shorts (ignored): " + ", ".join(r["tradingsymbol"] for r in self.shorts))
+        if st.reconcile:
+            lines.append(f"Kite check {st.reconcile.get('at', '')}: gap {rupees(st.reconcile.get('last_gap', 0))}"
+                         + (" (MISMATCH)" if self.reconcile_alerted else ""))
+        if st.dry_exits:
+            d = st.dry_exits[0]
+            lines.append(f"Dry-run exits: {len(st.dry_exits)} (first {d['at']}, {d['reason']}, net then {rupees(d['net_at'])})")
         pauses = [n for n, on in (("auto-exit", st.pause_auto_exit), ("notifications", st.pause_notifications),
                                   ("square-off", st.pause_squareoff)) if on]
         if pauses:
@@ -820,8 +925,25 @@ class Service:
             f"turnover {rupees(b['turnover'])}\n"
             f"{slippage.summary(st.slippage)}\n"
             f"{stops.compare(st.stop_log)}"
+            + self._dry_exit_lines(b["net"])
+            + (f"\nBooks vs Kite: largest gap {rupees(st.reconcile.get('max_gap', 0))}"
+               + (f", {st.reconcile['alerts']} mismatch alert(s)" if st.reconcile.get("alerts") else "")
+               if st.reconcile else "")
             + (f"\n{self._week_lines(now.date())}"
                if brake.monday(next_trading_day(now.date())) != brake.monday(now.date()) else ""))
+
+    def _dry_exit_lines(self, actual_net: float) -> str:
+        """Dry-run: the first simulated exit against the day's real result. The first one is
+        the one that counts: in live mode it would have closed the book there, and the rest
+        of the day would have been a different day."""
+        exits = self.state.dry_exits
+        if not exits:
+            return ""
+        d = exits[0]
+        would = d["net_at"] - d["given_up"]
+        return (f"\nDry-run: first exit {d['at']} ({d['reason']}) at net {rupees(d['net_at'])}, "
+                f"about {rupees(would)} after the simulated limit prices; the day ended {rupees(actual_net)} "
+                f"({len(exits)} simulated exit(s) in all)")
 
     # ================================================================ telegram
     def _telegram_loop(self) -> None:

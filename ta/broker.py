@@ -104,6 +104,11 @@ class DryRunBroker:
     fallback) and reduce the quantity the positions read reports, so the exit sweep
     sees the book go flat exactly as it would live. Cancels and modifies of real
     orders are logged, never sent: in dry-run the TA must not touch the real book.
+
+    The reduction lasts only for the sweep: `end_sweep()` drops it, so afterwards the
+    positions read is the real account again (2026-11-28: a day-long reduction hid real
+    positions and, with the simulated fills booked, put the TA's net lakhs away from Kite's).
+    The service's positions poll reads the real broker directly, never this one.
     """
 
     def __init__(self, real: Broker, on_action=None, clock=time.time):
@@ -118,6 +123,11 @@ class DryRunBroker:
     def reset_day(self) -> None:
         with self._lock:
             self._orders.clear()
+            self._sold.clear()
+
+    def end_sweep(self) -> None:
+        """The simulated sales stop counting: the real position is still open."""
+        with self._lock:
             self._sold.clear()
 
     # ---- reads

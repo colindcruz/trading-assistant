@@ -210,6 +210,10 @@ class Settings:
     stop_ladder: str = "v1"            # the ladder that alerts and exits; the other is recorded alongside
     stop_exits: str = "log"            # log = alert and record only; live = sell on a hit (also needs /live)
 
+    # --- books vs Kite: the TA's gross P&L against Kite's positions P&L, every positions poll ---
+    reconcile_alert_rs: float = 10_000.0     # a gap larger than this ... (0 = check off)
+    reconcile_after_seconds: float = 60.0    # ... for this long sends one URGENT alert
+
     @classmethod
     def from_env(cls) -> "Settings":
         state_dir = Path(_env("STATE_DIR", "."))
@@ -258,6 +262,8 @@ class Settings:
             watch_refresh_seconds=_env_float("WATCH_REFRESH_SECONDS", 60.0),
             stop_ladder=_env("STOP_LADDER", "v1").lower(),
             stop_exits=_env("STOP_EXITS", "log").lower(),
+            reconcile_alert_rs=_env_float("RECONCILE_ALERT_RS", 10_000.0),
+            reconcile_after_seconds=_env_float("RECONCILE_AFTER_SECONDS", 60.0),
         )
 
     def validate(self) -> list[str]:

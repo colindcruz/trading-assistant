@@ -38,6 +38,11 @@ NIFTY/SENSEX options and places real exit orders. Replaces `pnl-monitor` (and
 - Modes: `/dryrun`; `/live <rule>` (e.g. `/live lock`) makes only that rule's exits real while the
   others alert without simulating; `/live` is everything. Per-trade stops sell only with
   `STOP_EXITS=live` AND `/live`; otherwise they alert and record (v1 and wide ladders side by side).
+- The books hold only real fills, in every mode (fixed 2026-11-28). A dry-run exit is simulated and
+  logged (`DRY` orders, `dry_exits`) but never booked, and the real positions it "sold" are then the
+  trader's (no repeat sweeps). Positions polls read the real broker, never `DryRunBroker`, whose
+  simulated sales only count inside their own sweep. Every poll compares the TA's gross with Kite's
+  positions `pnl` (`RECONCILE_ALERT_RS`, 10k for 60 s -> one URGENT alert).
 - Deploy = `git archive HEAD` to the droplet, `pytest` there, `systemctl restart trading-assistant`;
   `/opt/trading-assistant/DEPLOYED_COMMIT` records what runs. Mode and live rules live in `store.json`.
 
