@@ -22,7 +22,7 @@ NIFTY/SENSEX options and places real exit orders. Replaces `pnl-monitor` (and
 
 ## Conventions
 
-- `ta/rules.py`, `ledger.py`, `stops.py`, `brake.py`, `slippage.py` and `watchlist.py` are pure:
+- `ta/rules.py`, `ledger.py`, `stops.py`, `brake.py`, `slippage.py`, `watchlist.py` and `book.py` are pure:
   no I/O, fully unit-tested. Keep them that way.
 - Every order goes through `ta/broker.py`; `DryRunBroker` simulates fills. Never a raw MARKET order
   (Kite rejects it); LIMIT sells below the bid inside the LPP band, prices rounded to tick.
@@ -40,6 +40,9 @@ NIFTY/SENSEX options and places real exit orders. Replaces `pnl-monitor` (and
 - Modes: `/dryrun`; `/live <rule>` (e.g. `/live lock`) makes only that rule's exits real while the
   others alert without simulating; `/live` is everything. Per-trade stops sell only with
   `STOP_EXITS=live` AND `/live`; otherwise they alert and record (v1 and wide ladders side by side).
+- `/book` (`ExitEngine.book`) is the one sell that is not an exit: it cancels nothing, sells at most
+  position − every resting SELL (anyone's), does not set `exiting` (rules keep running), and gives way
+  when its stop is hit or an exit is refused because it holds the sweep. Real only where an exit is.
 - The books hold only real fills, in every mode (fixed 2026-11-28). A dry-run exit is simulated and
   logged (`DRY` orders, `dry_exits`) but never booked, and the real positions it "sold" are then the
   trader's (no repeat sweeps). Positions polls read the real broker, never `DryRunBroker`, whose
@@ -54,5 +57,6 @@ The spec's last section, "Open items", is the to-do list; keep it current. As of
 deployed in dry-run (`1f29d03`, 2026-11-28: fixed -5L loss limit; dry-run books fixed, Kite check; hedges under ₹10 never exited) with the stop/trail engine (log mode), weekly brake, slippage
 logging and near-the-money watchlist. First session Monday 2026-11-02; `/live lock` planned from
 Tuesday if Monday's checks pass. Code is frozen while Colin is away (2026-11-02 to about
-2026-11-14). Next: rerun the replays on November's day files and candles, decide v1 vs wide,
-check real slippage, then build `/book` and the pinned live summary.
+2026-11-14). `/book` and the pinned live summary are built (2026-12-09, spec "The /book command" and
+"Pinned live summary"). Next: rerun the replays on November's day files and candles, decide v1 vs wide,
+check real slippage.

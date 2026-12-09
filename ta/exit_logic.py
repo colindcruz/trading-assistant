@@ -134,6 +134,13 @@ def is_open_order(order: dict) -> bool:
     return order.get("status") not in TERMINAL_STATUSES
 
 
+def resting_sell_qty(orders: list[dict], row: dict) -> int:
+    """Unfilled quantity in ANY open SELL order on one row (the TA's, OptionX's, manual).
+    What a partial sell must leave alone so the two together can never make a short."""
+    return sum(open_qty(o) for o in orders
+               if is_open_order(o) and o.get("transaction_type") == "SELL" and same_contract(o, row))
+
+
 def pending_sell_qty(orders: list[dict], row: dict, tag_prefix: str) -> int:
     """Unfilled quantity resting in OUR open SELL orders on one row. Only orders whose
     tag starts with our prefix count, so another system's order never blocks an exit."""

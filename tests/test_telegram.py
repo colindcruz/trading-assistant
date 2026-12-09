@@ -107,3 +107,43 @@ def test_alert_repeat_can_be_set_per_call():
     clock.t += 840
     n.alert("dead token", urgent=True, kind="session", repeat_seconds=900)
     assert len(http.posts) == 2
+
+
+class ApiHttp:
+    """Bot API calls (json payloads) answered from a script: method -> response body."""
+
+    def __init__(self, replies=None, updates=None):
+        self.replies, self.updates, self.calls = replies or {}, updates or [], []
+
+    def get(self, url, params=None, timeout=None):
+        return FakeResp({"ok": True, "result": self.updates})
+
+    def post(self, url, data=None, json=None, headers=None, timeout=None):
+        method = url.rsplit("/", 1)[-1]
+        self.calls.append((method, json if json is not None else data))
+        return FakeResp(self.replies.get(method, {"ok": True, "result": {"message_id": 42}}))
+
+
+def test_button_press_is_a_command_from_the_same_user_only():
+    press = {"update_id": 20, "callback_query": {"id": "cb1", "data": "/book 50 NFO:X:MIS", "from": {"id": 7},
+                                                 "message": {"chat": {"id": 100}}}}
+    stranger = {"update_id": 21, "callback_query": {"id": "cb2", "data": "/book 100 NFO:X:MIS", "from": {"id": 99},
+                                                    "message": {"chat": {"id": 100}}}}
+    http = ApiHttp(updates=[press, stranger])
+    cmds, offset = Telegram("bot", "100", "7", http=http).fetch_commands(0)
+    assert [c.text for c in cmds] == ["/book 50 NFO:X:MIS"] and offset == 22
+    assert [c[0] for c in http.calls] == ["answerCallbackQuery", "answerCallbackQuery"]   # spinners stopped
+
+
+def test_buttons_pin_and_edit_results():
+    http = ApiHttp({"editMessageText": {"ok": False, "description": "Bad Request: message to edit not found"}})
+    tg = Telegram("bot", "100", "7", http=http)
+    assert tg.send_buttons("which?", [("A x65", "/book 50 NFO:A:MIS")])
+    assert http.calls[-1][1]["reply_markup"] == {"inline_keyboard": [[{"text": "A x65", "callback_data": "/book 50 NFO:A:MIS"}]]}
+    assert tg.send_silent("summary") == 42 and http.calls[-1][1]["disable_notification"] is True
+    assert tg.pin(42) and http.calls[-1] == ("pinChatMessage", {"chat_id": "100", "message_id": 42, "disable_notification": True})
+    assert tg.edit(42, "x") == "gone"
+    http.replies["editMessageText"] = {"ok": False, "description": "Bad Request: message is not modified"}
+    assert tg.edit(42, "x") == "ok"
+    http.replies["editMessageText"] = {"ok": False, "description": "Too Many Requests: retry after 5"}
+    assert tg.edit(42, "x") == "error"

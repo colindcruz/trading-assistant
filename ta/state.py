@@ -53,7 +53,7 @@ class Store:
         self.data.setdefault("kill_pending", False)     # /kill sent with no day loaded: applies to the next day
         self.data.setdefault("live_rules", [])          # in dryrun: rules whose exits are real anyway ("/live lock")
         self.data.setdefault("first_day", "")           # the TA's first trading day: missing records count from here
-
+        self.data.setdefault("pinned", {})              # the pinned live summary: {"date": ..., "id": message_id}
 
     def save(self) -> None:
         save_json(self.path, self.data)
@@ -83,6 +83,15 @@ class Store:
     @first_day.setter
     def first_day(self, value: str) -> None:
         self.data["first_day"] = value
+        self.save()
+
+    @property
+    def pinned(self) -> dict:
+        return dict(self.data["pinned"])
+
+    @pinned.setter
+    def pinned(self, value: dict) -> None:
+        self.data["pinned"] = dict(value)
         self.save()
 
     @property

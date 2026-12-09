@@ -53,6 +53,51 @@ class Telegram:
             log.error("Telegram send error: %s", exc)
             return False
 
+    def _call(self, method: str, payload: dict) -> dict | None:
+        """One Bot API call; the decoded body, or None on a network error. Never raises."""
+        try:
+            resp = self.http.post(f"{self.base}/{method}", json=payload, timeout=self.timeout)
+            body = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            log.error("Telegram %s error: %s", method, exc)
+            return None
+        if not body.get("ok"):
+            log.warning("Telegram %s failed: %s", method, str(body.get("description"))[:200])
+        return body
+
+    def send_buttons(self, text: str, buttons: list[tuple[str, str]]) -> bool:
+        """A message with one inline button per row: (label, command text sent back when pressed)."""
+        body = self._call("sendMessage", {"chat_id": self.chat_id, "text": text, "reply_markup": {
+            "inline_keyboard": [[{"text": label, "callback_data": data[:64]}] for label, data in buttons]}})
+        return bool(body and body.get("ok"))
+
+    def send_silent(self, text: str) -> int | None:
+        """A message without a notification sound; its message_id, or None."""
+        body = self._call("sendMessage", {"chat_id": self.chat_id, "text": text, "disable_notification": True})
+        return int(body["result"]["message_id"]) if body and body.get("ok") else None
+
+    def edit(self, message_id: int, text: str) -> str:
+        """'ok', 'gone' (deleted or not editable: send a new one) or 'error' (try again later)."""
+        body = self._call("editMessageText", {"chat_id": self.chat_id, "message_id": message_id, "text": text})
+        if body is None:
+            return "error"
+        if body.get("ok"):
+            return "ok"
+        desc = str(body.get("description") or "").lower()
+        if "not modified" in desc:
+            return "ok"
+        if "not found" in desc or "can't be edited" in desc:
+            return "gone"
+        return "error"
+
+    def pin(self, message_id: int) -> bool:
+        body = self._call("pinChatMessage", {"chat_id": self.chat_id, "message_id": message_id,
+                                             "disable_notification": True})
+        return bool(body and body.get("ok"))
+
+    def unpin(self, message_id: int) -> None:
+        self._call("unpinChatMessage", {"chat_id": self.chat_id, "message_id": message_id})
+
     def ntfy(self, title: str, body: str, priority: str = "default") -> None:
         if not self.ntfy_topic:
             return
@@ -68,7 +113,8 @@ class Telegram:
         Messages from anyone else are dropped and logged. Never raises."""
         try:
             resp = self.http.get(f"{self.base}/getUpdates",
-                                 params={"offset": offset, "timeout": timeout, "allowed_updates": '["message"]'},
+                                 params={"offset": offset, "timeout": timeout,
+                                         "allowed_updates": '["message","callback_query"]'},
                                  timeout=timeout + 10)
             if not resp.ok:
                 log.error("getUpdates failed: %s", resp.status_code)
@@ -80,7 +126,13 @@ class Telegram:
         out, next_offset = [], offset
         for u in updates:
             next_offset = max(next_offset, int(u.get("update_id", 0)) + 1)
-            msg = u.get("message") or {}
+            cb = u.get("callback_query")
+            if cb:
+                # a button press: its data is the command text (e.g. "/book 50 NFO:...:MIS")
+                self._call("answerCallbackQuery", {"callback_query_id": cb.get("id")})
+                msg = {"text": cb.get("data"), "from": cb.get("from"), "chat": (cb.get("message") or {}).get("chat")}
+            else:
+                msg = u.get("message") or {}
             text = (msg.get("text") or "").strip()
             from_id = str((msg.get("from") or {}).get("id", ""))
             chat_id = str((msg.get("chat") or {}).get("id", ""))

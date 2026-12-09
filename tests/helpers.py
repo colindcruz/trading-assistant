@@ -194,6 +194,35 @@ class FakeTelegram:
     def ntfy(self, title, body, priority="default"):
         self.ntfys.append((title, body, priority))
 
+    # ---- buttons and the pinned summary
+    buttons: list
+    messages: dict
+    pins: list
+    edit_result = "ok"
+
+    def send_buttons(self, text, buttons):
+        self.__dict__.setdefault("buttons", []).append((text, buttons))
+        return True
+
+    def send_silent(self, text):
+        msgs = self.__dict__.setdefault("messages", {})
+        mid = 500 + len(msgs)
+        msgs[mid] = text
+        return mid
+
+    def edit(self, message_id, text):
+        if self.edit_result != "ok":
+            return self.edit_result
+        self.__dict__.setdefault("messages", {})[message_id] = text
+        return "ok"
+
+    def pin(self, message_id):
+        self.__dict__.setdefault("pins", []).append(("pin", message_id))
+        return True
+
+    def unpin(self, message_id):
+        self.__dict__.setdefault("pins", []).append(("unpin", message_id))
+
     def fetch_commands(self, offset, timeout=1):
         from ta.telegram import Command
         out = [Command(offset + i + 1, t, f, c) for i, (t, f, c) in enumerate(self.queued) if f == "7" and c == "100"]

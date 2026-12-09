@@ -32,7 +32,7 @@ from datetime import datetime
 
 from .config import Settings
 from .exit_logic import (LONG, SHORT, TERMINAL_STATUSES, is_open_order, lpp_floor, pending_sell_qty,
-                         round_to_tick, same_contract, select_index_options, split_for_freeze)
+                         resting_sell_qty, round_to_tick, same_contract, select_index_options, split_for_freeze)
 
 log = logging.getLogger("ta.exit")
 
@@ -53,6 +53,19 @@ class SweepResult:
     failed: list[str] = field(default_factory=list)
     still_open: list[str] = field(default_factory=list)
     elapsed: float = 0.0
+    aborted: str = ""                                    # /book: why it stopped early (its stop was hit)
+    position_before: int = 0                             # /book: the position when the sell went out
+
+    @property
+    def filled(self) -> int:
+        return sum(int(o.get("filled", 0)) for o in self.placed)
+
+    @property
+    def avg_fill(self) -> float | None:
+        q = self.filled
+        if not q:
+            return None
+        return sum(int(o.get("filled", 0)) * float(o.get("avg_price") or o["price"]) for o in self.placed) / q
 
     @property
     def flat(self) -> bool:
@@ -119,6 +132,118 @@ class ExitEngine:
 
     def square_off(self, key: str, reason: str, qty: int | None = None) -> SweepResult:
         return self._sweep(reason, keys={key}, qty_cap=qty)
+
+    def book(self, key: str, qty: int, should_abort=None) -> SweepResult:
+        """/book: sell part (or all) of one position. Unlike an exit it cancels nothing of
+        anyone else's, sells at most what no resting SELL already covers, starts AT the best
+        bid, re-prices up to reprice_attempts times, and then cancels what is left unfilled.
+        `should_abort()` -> reason or "": checked between steps (the position's stop was hit);
+        the /book sell is then cancelled so the stop exit can have the position."""
+        result = SweepResult(reason="book")
+        if not self._sweep_lock.acquire(blocking=False):
+            result.already_running = True
+            return result
+        try:
+            return self._book(result, key, qty, should_abort or (lambda: ""))
+        finally:
+            self._sweep_lock.release()
+
+    def _book(self, result: SweepResult, key: str, qty: int, should_abort) -> SweepResult:
+        t0 = self.clock()
+        self._sweep_no += 1
+        now = self.now_fn()
+        result.started_at = now.strftime("%H:%M:%S")
+        tag_base = f"{TAG_PREFIX}B{now.strftime('%H%M%S')}{self._sweep_no % 100:02d}"
+        net, orders = self.broker.positions_net(), self.broker.orders()
+        longs, _ = self.long_rows(net)
+        row = next((r for r in longs if r["key"] == key), None)
+        if row is None:
+            result.nothing_to_do = True
+            return result
+        result.rows, result.position_before = [row], row["quantity"]
+        qty = min(qty, row["quantity"] - resting_sell_qty(orders, row))
+        if qty <= 0:
+            result.nothing_to_do = True
+            return result
+        bid, ref = self._bid_and_ref(row)
+        price = self._book_price(bid, ref, row["tick_size"], 0)
+        tracked: dict[str, dict] = {}
+        for i, chunk in enumerate(split_for_freeze(qty, row["lot_size"], self.s.freeze_qty.get(row["index"], 1000)), 1):
+            info = self._place(row, chunk, price, f"{tag_base}{i:02d}"[:20], result, bid)
+            if info is not None:
+                tracked[info["order_id"]] = info
+        attempts = 0
+        while tracked:
+            self.sleep(self.s.reprice_interval_seconds)
+            try:
+                book = {str(o.get("order_id")): o for o in self.broker.orders()}
+            except Exception as exc:  # noqa: BLE001
+                log.error("orders() failed during /book: %s", exc)
+                continue
+            self._update_tracked(tracked, book, result)
+            live = {oid: info for oid, info in tracked.items() if not info.get("done")}
+            if not live:
+                break
+            why = should_abort()
+            if why or attempts >= self.s.reprice_attempts:
+                result.aborted = why
+                for oid, info in live.items():
+                    try:
+                        self.broker.cancel(oid, (book.get(oid) or {}).get("variety") or "regular")
+                        self.record_order({"action": "cancel", "order_id": oid, "symbol": info["symbol"], "type": "LIMIT",
+                                           "tag": info["tag"], "at": self._stamp(), "why": why or "/book unfilled"})
+                    except Exception as exc:  # noqa: BLE001 — it may have filled first
+                        log.warning("Cancel of /book order %s failed: %s", oid, exc)
+                self.sleep(self.s.reprice_interval_seconds)
+                try:
+                    self._update_tracked(tracked, {str(o.get("order_id")): o for o in self.broker.orders()}, result)
+                except Exception as exc:  # noqa: BLE001
+                    log.error("orders() failed after /book cancel: %s", exc)
+                unfilled = [f"{i['symbol']} x{i['qty'] - i['filled']}" for i in tracked.values()
+                            if i["filled"] < i["qty"]]
+                result.still_open = unfilled
+                break
+            attempts += 1
+            bid, ref = self._bid_and_ref(row)
+            new_price = min(min(i["price"] for i in live.values()), self._book_price(bid, ref, row["tick_size"], attempts))
+            for oid, info in live.items():
+                if new_price >= info["price"] or info["type"] != "LIMIT":
+                    continue
+                try:
+                    self.broker.modify_price(oid, new_price, (book.get(oid) or {}).get("variety") or "regular")
+                    self.record_order({"action": "modify", "order_id": oid, "symbol": info["symbol"], "price": new_price,
+                                       "attempt": attempts, "at": self._stamp()})
+                    info["price"] = new_price
+                except Exception as exc:  # noqa: BLE001
+                    log.error("Modify failed for /book order %s: %s", oid, exc)
+        result.elapsed = self.clock() - t0
+        log.info("/book %s %s x%d done: filled %d @ %s%s", tag_base, row["tradingsymbol"], qty, result.filled,
+                 result.avg_fill, f", aborted ({result.aborted})" if result.aborted else "")
+        return result
+
+    def _book_price(self, bid: float, ref: float, tick: float, attempt: int) -> float:
+        """Attempt 0: the best bid itself. Each re-price after that: the exit's bid-minus-buffer
+        ladder (a sell limit under the bid still fills at the bid; the buffer only makes it
+        marketable when the bid moves away)."""
+        if attempt == 0:
+            return max(round_to_tick(bid, tick), round_to_tick(lpp_floor(ref), tick), tick or 0.05)
+        return self._limit_price(bid, ref, tick, attempt - 1)
+
+    def _update_tracked(self, tracked: dict[str, dict], book: dict[str, dict], result: SweepResult) -> None:
+        for oid, info in tracked.items():
+            o = book.get(oid)
+            if o is None:
+                continue
+            info["status"] = o.get("status", "")
+            info["filled"] = int(o.get("filled_quantity") or 0)
+            info["avg_price"] = float(o.get("average_price") or 0)
+            if info["status"] in TERMINAL_STATUSES and not info.get("done"):
+                info["done"] = True
+                self.record_order({"action": "result", "order_id": oid, "symbol": info["symbol"], "status": info["status"],
+                                   "filled": info["filled"], "avg_price": info["avg_price"], "tag": info["tag"],
+                                   "at": self._stamp()})
+                if info["status"] == "REJECTED":
+                    result.failed.append(f"{info['symbol']} x{info['qty']}: rejected {o.get('status_message') or ''}".strip())
 
     # ------------------------------------------------------------ the sweep
     def _sweep(self, reason: str, keys: set[str] | None, qty_cap: int | None) -> SweepResult:

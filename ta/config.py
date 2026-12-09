@@ -215,6 +215,9 @@ class Settings:
     reconcile_alert_rs: float = 10_000.0     # a gap larger than this ... (0 = check off)
     reconcile_after_seconds: float = 60.0    # ... for this long sends one URGENT alert
 
+    # --- pinned live summary: one pinned Telegram message, edited in market hours ---
+    pinned_summary_seconds: float = 5.0      # edit at least this often (and on any change); 0 = off
+
     @classmethod
     def from_env(cls) -> "Settings":
         state_dir = Path(_env("STATE_DIR", "."))
@@ -265,6 +268,7 @@ class Settings:
             stop_exits=_env("STOP_EXITS", "log").lower(),
             reconcile_alert_rs=_env_float("RECONCILE_ALERT_RS", 10_000.0),
             reconcile_after_seconds=_env_float("RECONCILE_AFTER_SECONDS", 60.0),
+            pinned_summary_seconds=_env_float("PINNED_SUMMARY_SECONDS", 5.0),
         )
 
     def validate(self) -> list[str]:

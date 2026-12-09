@@ -20,12 +20,13 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 
+from . import book as bk
 from . import brake, rules, slippage, stops
 from .broker import Broker, DryRunBroker, KiteBroker
 from .clock import at_or_after, before, fmt_hhmm, in_market_hours, is_trading_day, next_trading_day, now_ist, rupees
 from .config import Settings, Thresholds
 from .exit_engine import TAG_PREFIX, ExitEngine, SweepResult
-from .exit_logic import LONG, build_instrument_index, select_index_options
+from .exit_logic import LONG, build_instrument_index, is_open_order, resting_sell_qty, same_contract, select_index_options
 from .ledger import ContractState, Fill, Ledger, fill_from_order_update, fill_from_trade
 from .rules import DayState, Event
 from .state import Store, load_day_record, save_day_record
@@ -51,6 +52,58 @@ class SwitchingBroker:
 
 
 SESSION_ALERT_REPEAT_SECONDS = 15 * 60   # a dead token is not fixed by nagging every minute
+
+
+class PinnedSummary:
+    """The pinned live summary: one Telegram message per day, pinned silently and then
+    edited. The main loop only hands over the latest text (post); the Telegram calls run on
+    their own thread when started, so a slow Telegram never holds up the rules. Without a
+    thread (tests) each post is sent at once. The message id is kept in store.json, so a
+    restart keeps editing the same message; a new day unpins the old one and pins a new one."""
+
+    def __init__(self, telegram, store: Store):
+        self.tg, self.store = telegram, store
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._pending: tuple[str, str] | None = None     # (date, text)
+        self.threaded = False
+
+    def post(self, day: str, text: str) -> None:
+        with self._lock:
+            self._pending = (day, text)
+        if self.threaded:
+            self._wake.set()
+        else:
+            self.flush()
+
+    def run(self, stop: threading.Event) -> None:
+        self.threaded = True
+        while not stop.is_set():
+            self._wake.wait(timeout=5)
+            self._wake.clear()
+            self.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            item, self._pending = self._pending, None
+        if item is None:
+            return
+        day, text = item
+        pinned = self.store.pinned
+        if pinned.get("date") == day and pinned.get("id"):
+            result = self.tg.edit(int(pinned["id"]), text)
+            if result == "ok":
+                return
+            if result == "error":                     # Telegram hiccup: the next post retries
+                return
+            log.info("Pinned summary %s is gone; sending a new one", pinned["id"])
+        elif pinned.get("id"):
+            self.tg.unpin(int(pinned["id"]))          # yesterday's
+        mid = self.tg.send_silent(text)
+        if mid is None:
+            return
+        self.tg.pin(mid)
+        self.store.pinned = {"date": day, "id": mid}
 
 
 class Service:
@@ -93,6 +146,12 @@ class Service:
         self.reconcile_alerted = False
         self.dry_squared: dict[str, tuple] = {}     # dry-run: contract key -> the blocked period it was simulated in
         self.add_alert_at: dict[str, float] = {}    # contract key -> clock() of its last "Add detected" alert
+        self.pinned = PinnedSummary(telegram, store)
+        self.pinned_at = -1e9                       # clock() of the last post to the pinned summary
+        self.pinned_body: tuple = ()                # (date, what it showed apart from the "updated" time)
+        self.pinned_closed_for = ""                 # date the after-close version was posted for
+        self.sweep_reason = ""                      # what the running sweep is for
+        self.book_abort = ""                        # set when an exit is refused because a /book holds the sweep
 
         self.sweep_thread: threading.Thread | None = None
         self.allowed_keys: set[str] = set()         # positions allowed to stay open during a trade-cap lockout
@@ -115,6 +174,9 @@ class Service:
             raise SystemExit("Fix .env: " + "; ".join(problems))
         log.info("Trading Assistant starting, mode=%s, state_dir=%s", self.store.mode, self.s.state_dir)
         threading.Thread(target=self._telegram_loop, name="telegram", daemon=True).start()
+        if self.s.pinned_summary_seconds > 0:
+            self.pinned.threaded = True
+            threading.Thread(target=self.pinned.run, args=(self.stop,), name="pinned", daemon=True).start()
         while not self.stop.is_set():
             try:
                 self.tick()
@@ -145,6 +207,7 @@ class Service:
         if in_market_hours(now, self.s.market_open, self.s.market_close) or at_or_after(now, self.s.market_close):
             self._run_rules(now)
             self._run_stops(now)
+        self._pinned_summary(now)
         self._heartbeat(now)
         self._eod_summary(now)
         self._persist()
@@ -780,31 +843,50 @@ class Service:
                                     f"Treat it as unprotected and exit or watch it yourself.", urgent=True)
 
     # ================================================================ sweeps
-    def _start_sweep(self, fn, reason: str) -> None:
-        if self.sweep_thread is not None and self.sweep_thread.is_alive():
+    def _sweep_busy(self) -> bool:
+        return self.sweep_thread is not None and self.sweep_thread.is_alive()
+
+    def _start_sweep(self, fn, reason: str, report=None) -> bool:
+        """Run `fn` on the sweep thread (one at a time). `report(result)` replaces the default
+        exit alert. False if another sweep holds the thread: an exit refused because a /book
+        holds it asks the /book to stop, and the stop retry or the positions poll sends it again."""
+        if self._sweep_busy():
+            if self.sweep_reason == "book" and reason != "book":
+                self.book_abort = reason
             log.info("Sweep already running; %s will be retried by the positions poll", reason)
-            return
-        self.state.exiting = True
+            return False
+        # A /book is not an exit: it must not hold back the rules (evaluate() does nothing while
+        # `exiting`). A rule that fires during one has its sweep refused, which stops the /book.
+        exiting = reason != "book"
+        if exiting:
+            self.state.exiting = True
         self.dirty = True
+        self.sweep_reason, self.book_abort = reason, ""
 
         def run():
             try:
                 result = fn()
             except Exception as exc:  # noqa: BLE001
                 log.exception("Sweep failed: %s", exc)
-                self.notifier.alert(f"EXIT SWEEP FAILED ({reason}): {exc}. Exit manually.", urgent=True)
+                self.notifier.alert(f"{'/book' if reason == 'book' else 'EXIT SWEEP'} FAILED ({reason}): {exc}. "
+                                    f"{'Check Kite' if reason == 'book' else 'Exit manually'}.", urgent=True)
                 result = None
             finally:
                 self.dry.end_sweep()       # simulated sales stop counting: the real positions are still open
-                self.state.exiting = False
+                if exiting:
+                    self.state.exiting = False
                 self.dirty = True
-            if result is not None and not result.already_running and not result.nothing_to_do:
+            if report is not None:
+                if result is not None:
+                    report(result)
+            elif result is not None and not result.already_running and not result.nothing_to_do:
                 self._record_dry_exit(result, reason)
                 self.notifier.alert(f"Exit ({reason}): {result.summary()}", urgent=not result.flat)
             self.last_positions_poll = 0.0   # poll right away
 
         self.sweep_thread = threading.Thread(target=run, name="sweep", daemon=True)
         self.sweep_thread.start()
+        return True
 
     def _record_dry_exit(self, result: SweepResult, reason: str) -> None:
         """Dry-run orders never reach Kite. Their fills are NOT booked: the books hold only the
@@ -1027,6 +1109,8 @@ class Service:
             return "Exit-all started; lockout for the day."
         if name == "set":
             return self._handle_set(args, now)
+        if name == "book":
+            return self._handle_book(args, now)
         pause_map = {
             "pause": ("pause_auto_exit", True, "Auto-exit PAUSED: rules alert only, no exit orders."),
             "resume": ("pause_auto_exit", False, "Auto-exit resumed."),
@@ -1048,9 +1132,147 @@ class Service:
             st.notes.append(f"{now:%H:%M:%S} /{name}")
             return msg
         if name in ("help", "start_help"):
-            return ("/status /kill /live /dryrun /exitall /set [name value [force]] "
-                    "/pause /resume /stop /start /pause_squareoff /resume_squareoff")
+            return ("/status /kill /live /dryrun /exitall /book <50 = percent | 1300 = quantity | 100 = all> "
+                    "/set [name value [force]] /pause /resume /stop /start /pause_squareoff /resume_squareoff")
         return f"Unknown command: {text[:30]}"
+
+    # ================================================================ /book
+    def _handle_book(self, args: list[str], now: datetime) -> str:
+        """Spec "The /book command". Sells part of one position at the best bid; the stop stays
+        and keeps trailing the rest. Allowed in lockout and cool-down (it only reduces a
+        position); not a trade. Real only where an exit would be: /live, or a dry-run simulation."""
+        st = self.state
+        if st is None or self.engine is None:
+            return "No session today."
+        ask, selector, err = bk.parse_book_args(args)
+        if err:
+            return err
+        if st.killed:
+            return "KILLED: no orders today, /book included. Sell in Kite."
+        rows = list(self.rows)
+        if not rows:
+            return "No open position to book."
+        if selector:
+            picked = [r for r in rows if r["key"] == selector] or \
+                     [r for r in rows if r["tradingsymbol"].upper() == selector.upper()]
+            if len(picked) != 1:
+                return f"No single open position matches {selector}. Open: " + \
+                       ", ".join(f"{r['tradingsymbol']} x{r['quantity']}" for r in rows)
+            row = picked[0]
+        elif len(rows) == 1:
+            row = rows[0]
+        else:
+            self.tg.send_buttons(f"/book {args[0]}: which position?",
+                                 [(f"{r['tradingsymbol']} x{r['quantity']}", f"/book {args[0]} {r['key']}") for r in rows])
+            return ""
+        engine = self._engine_for("manual book")
+        if engine is None:
+            return f"Not sent: only {', '.join(self.store.live_rules)} is live. Sell in Kite yourself."
+        dry = self._simulated(engine)
+        try:
+            resting = resting_sell_qty(self.real.orders(), row)
+        except Exception as exc:  # noqa: BLE001
+            return f"/book not sent: could not read orders ({exc})."
+        qty, note = bk.book_quantity(ask, row["quantity"], row["lot_size"], resting)
+        if qty <= 0:
+            return f"/book {row['tradingsymbol']}: {note}."
+        if self._sweep_busy():
+            return "/book not sent: an exit is running. Try again in a few seconds."
+        key = row["key"]
+        st.notes.append(f"{now:%H:%M:%S} /book {' '.join(args[:1])} {row['tradingsymbol']}: {qty} of {row['quantity']}")
+        self.dirty = True
+        self._start_sweep(lambda: engine.book(key, qty, should_abort=lambda: self._book_abort(key)), "book",
+                          report=lambda r: self._book_report(r, row, qty, note, dry))
+        return (f"{'DRY RUN ' if dry else ''}/book {row['tradingsymbol']}: selling {qty} of {row['quantity']} at the best bid"
+                + (f" ({note})" if note else "") + ".")
+
+    def _book_abort(self, key: str) -> str:
+        """Why a running /book must give way, or "": its stop was hit and will sell, or an exit
+        was refused because the /book holds the sweep."""
+        if self.book_abort:
+            return f"{self.book_abort} needs the exit"
+        t = self.state.stops.get(key) if self.state else None
+        if t is not None and t["ladders"][t["active"]]["hit_at"] is not None and self._stops_act() is None:
+            return "its stop was hit"
+        return ""
+
+    def _book_report(self, result: SweepResult, row: dict, asked: int, note: str, dry: bool) -> None:
+        sym = row["tradingsymbol"]
+        if result.already_running:
+            self.notifier.alert(f"/book {sym} not sent: an exit is running.")
+            return
+        if result.nothing_to_do:
+            self.notifier.alert(f"/book {sym}: nothing sold; the position is closed or covered by resting sell orders.")
+            return
+        st = self.state
+        c = self.ledger.contracts.get(row["key"]) if self.ledger else None
+        cost = c.avg_cost if c is not None and c.avg_cost else row["average_price"]
+        t = st.stops.get(row["key"])
+        stop = stops.active_stop(st.stops, row["key"])
+        stage = t["ladders"][t["active"]]["stage"] if t else ""
+        left = result.position_before - (0 if dry else result.filled)
+        extra = [note] if note else []
+        if result.aborted:
+            extra.append(f"Stopped early: {result.aborted}")
+        if result.still_open:
+            extra.append("Unfilled after the re-prices, cancelled: " + ", ".join(result.still_open))
+        if result.failed:
+            extra.append("FAILED: " + "; ".join(result.failed))
+        self.notifier.alert(bk.booked_reply(sym, result.filled, result.avg_fill, cost, left, stop, stage, asked, dry, ". ".join(extra)),
+                            urgent=bool(result.failed))
+        self.last_positions_poll = 0.0
+
+    # ================================================================ pinned live summary
+    def _pinned_summary(self, now: datetime) -> None:
+        """Spec "Seeing your stops": one pinned message, edited every PINNED_SUMMARY_SECONDS and
+        on any change, during market hours; one last edit after the close."""
+        st, lg = self.state, self.ledger
+        if st is None or lg is None or self.s.pinned_summary_seconds <= 0:
+            return
+        market = in_market_hours(now, self.s.market_open, self.s.market_close)
+        closed = at_or_after(now, self.s.market_close)
+        if not market and not (closed and self.pinned_closed_for != st.date):
+            return
+        body = (st.date, self._pinned_body(now, closed))
+        since = self.clock() - self.pinned_at
+        if not closed and since < self.s.pinned_summary_seconds and (body == self.pinned_body or since < 1.0):
+            return
+        self.pinned_at, self.pinned_body = self.clock(), body
+        if closed:
+            self.pinned_closed_for = st.date
+        self.pinned.post(st.date, bk.summary_text(*body[1], updated=f"{now:%H:%M:%S}"))
+
+    def _pinned_body(self, now: datetime, closed: bool) -> tuple:
+        st, lg = self.state, self.ledger
+        ltp = self._ltp_by_key()
+        orders: list[dict] = []
+        if self.rows and not closed:
+            try:
+                orders = self.real.orders()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("orders() failed for the pinned summary: %s", exc)
+        positions = []
+        for r in self.rows:
+            t = st.stops.get(r["key"])
+            tps = [o for o in orders if is_open_order(o) and o.get("transaction_type") == "SELL"
+                   and o.get("order_type") == "LIMIT" and same_contract(o, r)
+                   and not str(o.get("tag") or "").startswith(TAG_PREFIX)]
+            positions.append({
+                "symbol": r["tradingsymbol"], "qty": r["quantity"], "avg": r["average_price"],
+                "ltp": ltp.get(f"{r['exchange']}:{r['tradingsymbol']}") or r.get("last_price"),
+                "stop": stops.active_stop(st.stops, r["key"]),
+                "stage": (t["ladders"][t["active"]]["stage"] + (" HIT" if t["ladders"][t["active"]]["hit_at"] else "")) if t else "",
+                "tp": ", ".join(f"{int(o.get('pending_quantity') or o.get('quantity') or 0)}@{float(o.get('price') or 0):g}"
+                                for o in tps),
+                "hedge": self._hedge_row(r),
+            })
+        trades = (f"trades {st.trades_used(lg.trades_opened)}/{st.thresholds.max_trades}" if st.thresholds.max_trades > 0
+                  else f"trades {st.trades_used(lg.trades_opened)}")
+        blocked = st.blocked_reason(now, self.s.no_new_time)
+        header = (f"LIVE SUMMARY {self.mode_label()}{' KILLED' if st.killed else ''}{' EXITING' if st.exiting else ''}"
+                  + (" (market closed)" if closed else ""))
+        footer = f"Blocked: {blocked}" if blocked and not closed else ""
+        return (header, positions, self.net_pnl(), trades, st.floor, footer)
 
     def _handle_set(self, args: list[str], now: datetime) -> str:
         st = self.state

@@ -26,6 +26,15 @@ Capital is Kite's `opening_balance` plus pledged-holdings `collateral`, read bef
 `/set` (list) or `/set <name> <value> [force]`, `/pause` `/resume` (auto-exit),
 `/stop` `/start` (notifications), `/pause_squareoff` `/resume_squareoff`.
 
+`/book 50` sells 50% of a position, `/book 1300` sells 1,300, `/book 100` closes it (100 or
+less is a percent; more is a quantity). Whole lots, at the best bid, re-priced up to 3 times,
+then the rest is cancelled. It never touches other orders and never sells what a resting
+SELL already covers. With several positions open, buttons pick one. The stop stays and keeps
+trailing the rest. Real in `/live`, simulated in dry-run, refused when only some rules are live.
+
+A pinned message shows each position (quantity, average, LTP, stop and stage, resting
+take-profit), net, trades and the lock floor, edited every 5 s in market hours.
+
 Loosening a rule during market hours needs `force`. Pauses expire at the next session.
 Only `TELEGRAM_USER_ID` is accepted.
 
