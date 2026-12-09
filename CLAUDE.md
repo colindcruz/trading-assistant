@@ -36,6 +36,11 @@ NIFTY/SENSEX options and places real exit orders. Replaces `pnl-monitor` (and
 - Hedges: bought options with LTP under ₹10 (`SKIP_BELOW_PRICE`, decided 2026-11-28) are never sold
   by any exit, get no stop, and alone never trigger an exit; their P&L still counts in net.
 - No daily trade cap (`MAX_TRADES=0`, decided 2026-10-31); the loss limit ends the day.
+- NIFTY lot cap (`MAX_LOTS_NIFTY=30`, decided 2026-12-09): a NIFTY contract (both products) above the cap
+  has only the excess squared off. The fill rule only detects (`LOT_CAP_OVER`, skipped when a lockout or
+  trade-cap square-off already sells that fill); `Service._enforce_lot_cap` on the positions poll is the one
+  place that sells, from Kite's positions less our pending sells, so nothing is sold twice. It is also the
+  retry, the missed-fill backstop and what applies a lowered cap. Live rule `lotcap`; `/set nifty_max_lots`.
   Positions squared off on sight (lockout, cool-down) are void trades and are not counted.
 - Modes: `/dryrun`; `/live <rule>` (e.g. `/live lock`) makes only that rule's exits real while the
   others alert without simulating; `/live` is everything. Per-trade stops sell only with

@@ -25,7 +25,7 @@ from .broker import Broker, DryRunBroker, KiteBroker
 from .clock import at_or_after, before, fmt_hhmm, in_market_hours, is_trading_day, next_trading_day, now_ist, rupees
 from .config import Settings, Thresholds
 from .exit_engine import TAG_PREFIX, ExitEngine, SweepResult
-from .exit_logic import LONG, build_instrument_index, select_index_options
+from .exit_logic import LONG, build_instrument_index, pending_sell_qty, select_index_options
 from .ledger import ContractState, Fill, Ledger, fill_from_order_update, fill_from_trade
 from .rules import DayState, Event
 from .state import Store, load_day_record, save_day_record
@@ -35,7 +35,7 @@ from .watchlist import SPOT_KEYS, near_money_tokens
 log = logging.getLogger("ta")
 
 ADD_ALERT_SECONDS = 120.0   # at most one "Add detected" alert per contract in this many seconds
-LIVE_RULE_NAMES = ("lock", "loss", "eod")   # rules that "/live <rule>" can make real while the rest stay dry-run
+LIVE_RULE_NAMES = ("lock", "loss", "eod", "lotcap")   # rules that "/live <rule>" can make real while the rest stay dry-run
 
 
 class SwitchingBroker:
@@ -72,6 +72,7 @@ class Service:
         self.state: DayState | None = None
         self.ledger: Ledger | None = None
         self.instruments: dict = {}
+        self.lot_cap_told: dict[str, tuple] = {}   # lot cap alerts already sent for unsold excess
         self.token_to_key: dict[int, str] = {}
         self.engine: ExitEngine | None = None            # follows the mode (dry-run broker in dryrun)
         self.live_engine: ExitEngine | None = None       # always the real broker: live rules while in dryrun
@@ -360,12 +361,26 @@ class Service:
                                                    fill.quantity, fill.price, ref, kind, age))
         self.dirty = True
 
+    def _lot_cap_input(self, fill: Fill) -> rules.LotCapInput | None:
+        """Index, lot size and open quantities the NIFTY lot cap needs; None for a contract
+        outside the instrument index (the cap then does nothing)."""
+        meta = self.instruments.get((fill.exchange, fill.tradingsymbol)) if self.instruments else None
+        if meta is None or self.ledger is None:
+            return None
+        inst_key = f"{fill.exchange}:{fill.tradingsymbol}"
+        contracts = self.ledger.contracts
+        return rules.LotCapInput(
+            index=meta["index"], lot_size=int(meta["lot_size"]),
+            instrument_qty=sum(c.qty for c in contracts.values() if c.instrument_key == inst_key),
+            key_qty=contracts[fill.key].qty if fill.key in contracts else 0)
+
     def _apply_fill(self, fill: Fill, now: datetime) -> None:
         if self.ledger is None or self.state is None:
             return
         for ev in self.ledger.apply(fill):
             log.info("Ledger: %s %s trade=%s", ev.kind, ev.key, ev.trade_no)
-            for event in rules.on_ledger_event(self.state, ev, now, self.ledger.trades_opened, self.s.no_new_time):
+            for event in rules.on_ledger_event(self.state, ev, now, self.ledger.trades_opened, self.s.no_new_time,
+                                               self._lot_cap_input(fill)):
                 self._act(event, now)
             self._stop_on_ledger(ev, fill, now)
             self.dirty = True
@@ -417,6 +432,7 @@ class Service:
         self._adopt_unknown_positions(now)
         self._check_books_match_kite(net, now)
         self._enforce_lockout(now)
+        self._enforce_lot_cap(now)
         self._check_unprotected(now)
 
     def _check_books_match_kite(self, net: list[dict], now: datetime) -> None:
@@ -525,6 +541,12 @@ class Service:
         st = self.state
         log.info("Event %s: %s", event.kind, event.message)
         self.dirty = True
+        if event.kind == "LOT_CAP_OVER":
+            # Detection only: check the real positions right away. _enforce_lot_cap is the one
+            # place that sells over-cap lots, and it alerts.
+            st.notes.append(f"{now:%H:%M:%S} {event.message}")
+            self.last_positions_poll = 0.0
+            return
         if event.kind == "TRADE_CAP_LOCKOUT":
             self.allowed_keys = {r["key"] for r in self.rows}
         urgent = event.urgent
@@ -609,6 +631,63 @@ class Service:
         self._start_sweep(lambda: engine.exit_all(f"{reason} square-off") if len(offenders) == len(self.rows)
                           else self._square_off_many(engine, offenders, reason), reason)
 
+    def _enforce_lot_cap(self, now: datetime) -> None:
+        """NIFTY lot cap, positions poll path: the one place that squares off over-cap lots.
+        Reads the real account's positions (both products of a contract count) less our own
+        pending sells, so it never sells the same excess twice. It is also the retry when a
+        sweep was already running, the backstop for a missed fill, and what applies a cap
+        lowered with /set. Sells only the excess, from the contract's largest product row."""
+        st = self.state
+        if st is None or not self.rows or st.exiting or st.killed or st.pause_squareoff:
+            return
+        cap = st.thresholds.nifty_max_lots
+        if cap <= 0:
+            return
+        by_contract: dict[str, list[dict]] = {}
+        for r in self.rows:
+            if r.get("index") == "NIFTY" and not self._hedge_row(r):
+                by_contract.setdefault(f"{r['exchange']}:{r['tradingsymbol']}", []).append(r)
+        over = [(rs, sum(r["quantity"] for r in rs) - cap * int(rs[0]["lot_size"]))
+                for rs in by_contract.values()]
+        over = [(rs, excess) for rs, excess in over if excess > 0]
+        if not over:
+            return
+        try:
+            orders = self.real.orders()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("orders() failed in the lot cap check: %s", exc)
+            return
+        for rows_, excess in over:
+            excess -= sum(pending_sell_qty(orders, r, TAG_PREFIX) for r in rows_)
+            if excess <= 0:
+                continue
+            row = max(rows_, key=lambda r: r["quantity"])
+            qty = min(excess, row["quantity"])
+            total = sum(r["quantity"] for r in rows_)
+            lot_size = int(row["lot_size"])
+            text = (f"NIFTY LOT CAP: {row['tradingsymbol']} {total // lot_size} lots open, cap {cap} "
+                    f"({cap * lot_size} qty). Excess {qty}.")
+            reason = "lot cap"
+            engine = self._engine_for(reason)
+            if engine is None or self._simulated(engine):
+                # not sold for real: tell once per situation, not every poll
+                told = (row["key"], total, cap)
+                if self.lot_cap_told.get(row["key"]) == told:
+                    continue
+                self.lot_cap_told[row["key"]] = told
+                st.notes.append(f"{now:%H:%M:%S} {text}")
+                if engine is None:
+                    self.notifier.alert(f"{text}\nNot sold: only {', '.join(self.store.live_rules)} is live.",
+                                        urgent=True, kind="LOT_CAP_SQUAREOFF")
+                    continue
+                self.notifier.alert(f"{text}\nDRY RUN: square-off simulated, not sold.",
+                                    urgent=True, kind="LOT_CAP_SQUAREOFF")
+            else:
+                self.notifier.alert(f"{text}\nSquaring off the excess.", urgent=True, kind="LOT_CAP_SQUAREOFF")
+            key = row["key"]
+            self._start_sweep(lambda: engine.square_off(key, reason, qty), reason)
+            return   # one sweep at a time; the next poll handles any other contract
+
     def _square_off_many(self, engine: ExitEngine, rows: list[dict], reason: str) -> SweepResult:
         last = SweepResult(reason=reason, nothing_to_do=True)
         for r in rows:
@@ -619,8 +698,11 @@ class Service:
     @staticmethod
     def rule_of(reason: str) -> str:
         """The rule an exit belongs to, from its reason: 'lock' (profit-lock exit and the
-        cool-down after it), 'loss', 'eod' (3:06pm exit, 3:10pm cut-off), 'manual', 'other'."""
+        cool-down after it), 'loss', 'eod' (3:06pm exit, 3:10pm cut-off), 'lotcap' (NIFTY
+        lots over the cap), 'manual', 'other'."""
         r = reason.lower()
+        if r == "lot cap":
+            return "lotcap"
         if "profit lock" in r or r.startswith("cool-down"):
             return "lock"
         if "loss limit" in r:
@@ -1032,8 +1114,8 @@ class Service:
             "resume": ("pause_auto_exit", False, "Auto-exit resumed."),
             "stop": ("pause_notifications", False, None),
             "start": ("pause_notifications", False, "Notifications on."),
-            "pause_squareoff": ("pause_squareoff", True, "Lockout square-off PAUSED: new positions during lockout are alerted, not sold."),
-            "resume_squareoff": ("pause_squareoff", False, "Lockout square-off resumed."),
+            "pause_squareoff": ("pause_squareoff", True, "Square-off PAUSED: new positions during lockout and NIFTY lots over the cap are alerted, not sold."),
+            "resume_squareoff": ("pause_squareoff", False, "Square-off resumed (lockout and NIFTY lot cap)."),
         }
         if name in pause_map:
             if st is None:
@@ -1066,7 +1148,7 @@ class Service:
         if name not in Thresholds.SETTABLE:
             return f"Unknown setting {name}. /set alone lists them."
         try:
-            new = int(raw) if name in ("max_trades", "cooldown_minutes") else float(raw)
+            new = int(raw) if name in ("max_trades", "cooldown_minutes", "nifty_max_lots") else float(raw)
         except ValueError:
             return f"Bad value {raw!r}."
         if new < 0:
