@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from .config import Settings
-from .exit_logic import (LONG, SHORT, TERMINAL_STATUSES, is_open_order, lpp_floor, pending_sell_qty,
+from .exit_logic import (LONG, SHORT, TERMINAL_STATUSES, is_open_order, lpp_floor, open_qty, pending_sell_qty,
                          resting_sell_qty, round_to_tick, same_contract, select_index_options, split_for_freeze)
 
 log = logging.getLogger("ta.exit")
@@ -49,6 +49,7 @@ class SweepResult:
     shorts: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     cancelled: int = 0
+    trimmed: list[str] = field(default_factory=list)      # keep_others: other sells cut down, e.g. "SL 2275->1950"
     placed: list[dict] = field(default_factory=list)     # one per order sent (final status filled in)
     failed: list[str] = field(default_factory=list)
     still_open: list[str] = field(default_factory=list)
@@ -77,6 +78,8 @@ class SweepResult:
         if self.nothing_to_do:
             return "nothing to exit" + (f" (skipped: {', '.join(self.skipped)})" if self.skipped else "")
         parts = [f"{len(self.placed)} order(s) for {len(self.rows)} position(s), {self.cancelled} cancelled"]
+        if self.trimmed:
+            parts.append("kept your orders, cut to the lots left: " + "; ".join(self.trimmed))
         filled = sum(int(o.get("filled", 0)) for o in self.placed)
         parts.append(f"filled {filled}")
         if self.failed:
@@ -130,8 +133,13 @@ class ExitEngine:
     def exit_all(self, reason: str) -> SweepResult:
         return self._sweep(reason, keys=None, qty_cap=None)
 
-    def square_off(self, key: str, reason: str, qty: int | None = None) -> SweepResult:
-        return self._sweep(reason, keys={key}, qty_cap=qty)
+    def square_off(self, key: str, reason: str, qty: int | None = None, keep_others: bool = False) -> SweepResult:
+        """Sell `qty` (or all) of one position. Normally everything resting on the contract is
+        cancelled first. With keep_others (and a qty), other systems' and your own resting
+        SELLs (stop-loss, take-profit) are kept and only cut down to the quantity left after
+        the sale, so the stop still covers the rest; if Kite does not confirm the cut, it
+        falls back to cancelling them, as a square-off must still happen."""
+        return self._sweep(reason, keys={key}, qty_cap=qty, keep_others=keep_others and qty is not None)
 
     def book(self, key: str, qty: int, should_abort=None) -> SweepResult:
         """/book: sell part (or all) of one position. Unlike an exit it cancels nothing of
@@ -246,18 +254,20 @@ class ExitEngine:
                     result.failed.append(f"{info['symbol']} x{info['qty']}: rejected {o.get('status_message') or ''}".strip())
 
     # ------------------------------------------------------------ the sweep
-    def _sweep(self, reason: str, keys: set[str] | None, qty_cap: int | None) -> SweepResult:
+    def _sweep(self, reason: str, keys: set[str] | None, qty_cap: int | None,
+               keep_others: bool = False) -> SweepResult:
         result = SweepResult(reason=reason)
         if not self._sweep_lock.acquire(blocking=False):
             result.already_running = True
             log.warning("Exit (%s) requested while another sweep is running; ignored", reason)
             return result
         try:
-            return self._run(result, keys, qty_cap)
+            return self._run(result, keys, qty_cap, keep_others)
         finally:
             self._sweep_lock.release()
 
-    def _run(self, result: SweepResult, keys: set[str] | None, qty_cap: int | None) -> SweepResult:
+    def _run(self, result: SweepResult, keys: set[str] | None, qty_cap: int | None,
+             keep_others: bool = False) -> SweepResult:
         t0 = self.clock()
         self._sweep_no += 1
         now = self.now_fn()
@@ -289,8 +299,15 @@ class ExitEngine:
             return result
         result.rows = longs
 
-        # 2. cancel everything resting on these contracts (ours or not, including stop-losses)
-        result.cancelled = self._cancel_resting(longs)
+        # 2. cancel everything resting on these contracts (ours or not, including stop-losses),
+        #    or with keep_others only cut the other sells down to what the sale leaves
+        trimmed = self._trim_resting(longs, qty_cap) if keep_others and qty_cap is not None else None
+        if trimmed is None:
+            if keep_others:
+                log.warning("Exit sweep %s: resting orders not cut down; cancelling them instead", tag_base)
+            result.cancelled = self._cancel_resting(longs)
+        else:
+            result.trimmed = trimmed
 
         # 3. place one LIMIT SELL per slice, capped at what is really open now
         net = self.broker.positions_net()
@@ -321,6 +338,76 @@ class ExitEngine:
         return result
 
     # ------------------------------------------------------------ pieces
+    def _others_selling(self, orders: list[dict], row: dict) -> list[dict]:
+        return [o for o in orders if is_open_order(o) and o.get("transaction_type") == "SELL"
+                and same_contract(o, row) and not str(o.get("tag") or "").startswith(TAG_PREFIX)]
+
+    def _trim_resting(self, rows: list[dict], qty_cap: int) -> list[str] | None:
+        """Cut the other resting SELLs on each row so that, with the sale of up to qty_cap,
+        they cover no more than the position left: together they can never make a short.
+        Take-profits (LIMIT) are cut first, stops last; an order cut to nothing is cancelled.
+        Returns what was cut, or None if anything failed or Kite did not confirm in time
+        (the caller then cancels instead)."""
+        try:
+            orders = self.broker.orders()
+        except Exception as exc:  # noqa: BLE001
+            log.error("orders() failed before trim: %s", exc)
+            return None
+        keep_by_row: list[tuple[dict, int]] = []
+        done: list[str] = []
+        for row in rows:
+            ours = pending_sell_qty(orders, row, TAG_PREFIX)
+            sell = min(qty_cap, row["quantity"] - ours)
+            if sell <= 0:
+                continue
+            keep = row["quantity"] - ours - sell
+            keep_by_row.append((row, keep))
+            others = self._others_selling(orders, row)
+            cut = sum(open_qty(o) for o in others) - keep
+            if cut <= 0:
+                continue
+            lot = int(row.get("lot_size") or 1)
+            cut = -(-cut // lot) * lot
+            others.sort(key=lambda o: (o.get("order_type") != "LIMIT", -open_qty(o)))
+            for o in others:
+                if cut <= 0:
+                    break
+                pend = open_qty(o)
+                c = min(cut, pend)
+                oid, variety = o["order_id"], o.get("variety") or "regular"
+                try:
+                    if pend - c <= 0:
+                        self.broker.cancel(oid, variety)
+                        action = "cancel"
+                    else:
+                        self.broker.modify_quantity(oid, int(o.get("quantity") or pend) - c, variety,
+                                                   o.get("order_type"))
+                        action = "trim"
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("Cutting %s down failed: %s", oid, exc)
+                    return None
+                self.record_order({"action": action, "order_id": oid, "symbol": o.get("tradingsymbol"),
+                                   "type": o.get("order_type"), "tag": o.get("tag"), "from": pend,
+                                   "to": pend - c, "at": self._stamp()})
+                done.append(f"{o.get('order_type')} {pend}->{pend - c}")
+                cut -= c
+        if not done:
+            return done
+        waited = 0.0
+        while True:
+            try:
+                now_orders = self.broker.orders()
+            except Exception:  # noqa: BLE001
+                now_orders = None
+            if now_orders is not None and all(
+                    sum(open_qty(o) for o in self._others_selling(now_orders, row)) <= keep
+                    for row, keep in keep_by_row):
+                return done
+            if waited >= self.s.cancel_wait_seconds:
+                return None
+            self.sleep(0.25)
+            waited += 0.25
+
     def _cancel_resting(self, rows: list[dict]) -> int:
         try:
             orders = self.broker.orders()

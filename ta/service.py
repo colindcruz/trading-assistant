@@ -747,9 +747,10 @@ class Service:
                 self.notifier.alert(f"{text}\nDRY RUN: square-off simulated, not sold.",
                                     urgent=True, kind="LOT_CAP_SQUAREOFF")
             else:
-                self.notifier.alert(f"{text}\nSquaring off the excess.", urgent=True, kind="LOT_CAP_SQUAREOFF")
+                self.notifier.alert(f"{text}\nSelling the excess. Your stop and other orders on it stay, "
+                                    "cut down to the lots left.", urgent=True, kind="LOT_CAP_SQUAREOFF")
             key = row["key"]
-            self._start_sweep(lambda: engine.square_off(key, reason, qty), reason)
+            self._start_sweep(lambda: engine.square_off(key, reason, qty, keep_others=True), reason)
             return   # one sweep at a time; the next poll handles any other contract
 
     def _square_off_many(self, engine: ExitEngine, rows: list[dict], reason: str) -> SweepResult:

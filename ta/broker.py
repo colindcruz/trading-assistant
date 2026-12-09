@@ -33,6 +33,7 @@ class Broker(Protocol):
     def place_limit_sell(self, exchange: str, tradingsymbol: str, product: str, qty: int, price: float, tag: str) -> str: ...
     def place_market_sell(self, exchange: str, tradingsymbol: str, product: str, qty: int, tag: str, market_protection: int) -> str: ...
     def modify_price(self, order_id: str, price: float, variety: str = "regular") -> None: ...
+    def modify_quantity(self, order_id: str, quantity: int, variety: str = "regular", order_type: str | None = None) -> None: ...
     def cancel(self, order_id: str, variety: str = "regular") -> None: ...
 
 
@@ -93,6 +94,12 @@ class KiteBroker:
     def modify_price(self, order_id, price, variety="regular") -> None:
         self.kite.modify_order(variety=variety, order_id=order_id, price=price, order_type="LIMIT")
 
+    def modify_quantity(self, order_id, quantity, variety="regular", order_type=None) -> None:
+        """The order's total quantity (filled + pending); price, trigger and type unchanged
+        (the type is restated, as Kite may want it on a modify)."""
+        kw = {"order_type": order_type} if order_type else {}
+        self.kite.modify_order(variety=variety, order_id=order_id, quantity=int(quantity), **kw)
+
     def cancel(self, order_id, variety="regular") -> None:
         self.kite.cancel_order(variety=variety, order_id=order_id)
 
@@ -119,16 +126,19 @@ class DryRunBroker:
         self._n = 0
         self._orders: dict[str, dict] = {}
         self._sold: dict[tuple[str, str, str], int] = {}   # (exchange, symbol, product) -> qty sold today in dry-run
+        self._resized: dict[str, int] = {}                 # real order id -> simulated new total quantity (this sweep)
 
     def reset_day(self) -> None:
         with self._lock:
             self._orders.clear()
             self._sold.clear()
+            self._resized.clear()
 
     def end_sweep(self) -> None:
         """The simulated sales stop counting: the real position is still open."""
         with self._lock:
             self._sold.clear()
+            self._resized.clear()
 
     # ---- reads
     def positions_net(self) -> list[dict]:
@@ -148,7 +158,16 @@ class DryRunBroker:
     def orders(self) -> list[dict]:
         with self._lock:
             mine = [dict(o) for o in self._orders.values()]
-        return self.real.orders() + mine
+            resized = dict(self._resized)
+        real = []
+        for o in self.real.orders():
+            o = dict(o)
+            new = resized.get(str(o.get("order_id")))
+            if new is not None:
+                filled = int(o.get("filled_quantity") or 0)
+                o["quantity"], o["pending_quantity"] = new, max(0, new - filled)
+            real.append(o)
+        return real + mine
 
     def trades(self) -> list[dict]:
         return self.real.trades()
@@ -190,6 +209,13 @@ class DryRunBroker:
 
     def modify_price(self, order_id, price, variety="regular") -> None:
         self.on_action(f"would modify {order_id} to {price}")
+
+    def modify_quantity(self, order_id, quantity, variety="regular", order_type=None) -> None:
+        """Logged, never sent; for the rest of the sweep orders() shows it resized, so the
+        sweep sees what it would live. end_sweep() drops it: the real order is unchanged."""
+        with self._lock:
+            self._resized[str(order_id)] = int(quantity)
+        self.on_action(f"would change {order_id} quantity to {quantity}")
 
     def cancel(self, order_id, variety="regular") -> None:
         self.on_action(f"would cancel {order_id}")

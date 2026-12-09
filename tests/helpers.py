@@ -79,6 +79,7 @@ class FakeBroker:
         self._n = 0
         self.placed: list[dict] = []
         self.modified: list[tuple[str, float]] = []
+        self.resized: list[tuple[str, int]] = []
         self.cancelled: list[str] = []
         self.trades_rows: list[dict] = []
         self.spot: dict[str, float] = {}   # index LTP keys, e.g. "NSE:NIFTY 50"
@@ -175,6 +176,19 @@ class FakeBroker:
     def modify_price(self, order_id, price, variety="regular"):
         self.modified.append((order_id, price))
         self._orders[order_id]["price"] = price
+
+    modify_fails = False                 # set True: modify_quantity raises, like a Kite refusal
+    ignore_modify = False                # set True: accepted but the book never changes (unconfirmed)
+
+    def modify_quantity(self, order_id, quantity, variety="regular", order_type=None):
+        if self.modify_fails:
+            raise RuntimeError("modify refused")
+        self.resized.append((order_id, quantity))
+        if self.ignore_modify:
+            return
+        o = self._orders[order_id]
+        o["quantity"] = quantity
+        o["pending_quantity"] = max(0, quantity - int(o.get("filled_quantity") or 0))
 
     def cancel(self, order_id, variety="regular"):
         self.cancelled.append(order_id)

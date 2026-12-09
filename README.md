@@ -37,8 +37,10 @@ A pinned message shows each position (quantity, average, LTP, stop and stage, re
 take-profit), net, trades and the lock floor, edited every 5 s in market hours.
 
 `/live lotcap` makes only the NIFTY lot cap's square-offs real; `/set nifty_max_lots 40` changes the cap
-for the day (raising it is loosening). Like every square-off, it first cancels all open orders on that
-contract, stop-losses included.
+for the day (raising it is loosening). Unlike the other square-offs it keeps your stop-loss and
+take-profit on the contract: they are cut down (take-profits first) to the lots left after the sale, so
+together they never cover more than the position. If Kite refuses or does not confirm the cut, they are
+cancelled instead, as the cap must still be applied.
 
 Loosening a rule during market hours needs `force`. Pauses expire at the next session.
 Only `TELEGRAM_USER_ID` is accepted.

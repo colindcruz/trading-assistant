@@ -164,7 +164,7 @@ def test_live_lotcap_sells_exactly_the_excess_once(tmp_path):
     assert sold(b) == 5 * LOT                                   # once, not per fill and per poll
     assert all(o["tradingsymbol"] == NIFTY["tradingsymbol"] for o in b.placed)
     assert b.positions[0]["quantity"] == 30 * LOT
-    assert any("NIFTY LOT CAP" in t and "Squaring off the excess" in t for t in tg.sent)
+    assert any("NIFTY LOT CAP" in t and "Selling the excess" in t for t in tg.sent)
 
 
 def test_our_own_pending_sell_is_not_sold_again(tmp_path):
@@ -266,3 +266,68 @@ def test_a_resting_book_sell_counts_so_the_cap_does_not_sell_the_same_lots(tmp_p
     b2.add_resting_order(NIFTY, order_type="SL", transaction="SELL", qty=35 * LOT, tag=None)
     advance(svc2, holder2, clock2, ticks=3)
     assert sold(b2) == 5 * LOT
+
+
+# ---- the cap keeps your stop and other orders, cut down to the lots left (2026-12-09)
+def over_cap_with(tmp_path, orders, **broker_kw):
+    """35 lots held (cap 30) with these resting orders [(order_type, lots)]; lot cap live."""
+    b = FakeBroker(bids={"NFO:NIFTY26N0525000CE": 99.0})
+    for k, v in broker_kw.items():
+        setattr(b, k, v)
+    svc, tg, holder, clock = live_lotcap(tmp_path, b)
+    b.add_position(NIFTY, 35 * LOT, 100.0)
+    ids = [b.add_resting_order(NIFTY, order_type=t, transaction="SELL", qty=n * LOT) for t, n in orders]
+    advance(svc, holder, clock, ticks=3)
+    if svc.sweep_thread:
+        svc.sweep_thread.join(timeout=5)
+    return b, ids, tg
+
+
+def pending(b, oid):
+    return b._orders[oid]["pending_quantity"] if b._orders[oid]["status"] != "CANCELLED" else 0
+
+
+def test_cap_keeps_a_full_size_stop_cut_to_the_lots_left(tmp_path):
+    b, (sl,), tg = over_cap_with(tmp_path, [("SL", 35)])
+    assert sold(b) == 5 * LOT
+    assert sl not in b.cancelled and pending(b, sl) == 30 * LOT      # the stop still covers all 30
+    assert b.positions[0]["quantity"] == 30 * LOT
+
+
+def test_cap_cuts_take_profits_before_the_stop(tmp_path):
+    b, (tp, sl), _ = over_cap_with(tmp_path, [("LIMIT", 10), ("SL", 35)])
+    assert sold(b) == 5 * LOT
+    assert tp in b.cancelled                      # 10 lots cut to nothing: cancelled
+    assert pending(b, sl) == 30 * LOT             # then the stop cut by 5
+    assert pending(b, tp) + pending(b, sl) <= b.positions[0]["quantity"]
+
+
+def test_cap_leaves_a_smaller_stop_alone(tmp_path):
+    b, (sl,), _ = over_cap_with(tmp_path, [("SL", 20)])
+    assert sold(b) == 5 * LOT
+    assert b.resized == [] and b.cancelled == [] and pending(b, sl) == 20 * LOT
+
+
+def test_cap_cancels_instead_when_kite_refuses_the_cut(tmp_path):
+    b, (sl,), _ = over_cap_with(tmp_path, [("SL", 35)], modify_fails=True)
+    assert sl in b.cancelled and sold(b) == 5 * LOT          # the cap still happens
+
+
+def test_cap_cancels_instead_when_the_cut_is_not_confirmed(tmp_path):
+    b, (sl,), _ = over_cap_with(tmp_path, [("SL", 35)], ignore_modify=True)
+    assert b.resized and sl in b.cancelled and sold(b) == 5 * LOT
+
+
+def test_cap_in_dry_run_touches_no_real_order(tmp_path):
+    b = FakeBroker(bids={"NFO:NIFTY26N0525000CE": 99.0})
+    svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 10, 0))
+    b.add_position(NIFTY, 35 * LOT, 100.0)
+    sl = b.add_resting_order(NIFTY, order_type="SL", transaction="SELL", qty=35 * LOT)
+    advance(svc, holder, clock, ticks=3)
+    if svc.sweep_thread:
+        svc.sweep_thread.join(timeout=5)
+    assert b.placed == [] and b.resized == [] and b.cancelled == [] and pending(b, sl) == 35 * LOT
+    assert any("DRY RUN" in t for t in tg.sent)
+    notes = " | ".join(svc.state.notes)
+    assert f"would change {sl} quantity to {30 * LOT}" in notes      # simulated: the stop cut, not cancelled
+    assert f"would cancel {sl}" not in notes
