@@ -59,7 +59,7 @@ NIFTY/SENSEX options and places real exit orders. Replaces `pnl-monitor` (and
 ## Status
 
 The spec's last section, "Open items", is the to-do list; keep it current. As of 2026-10-31:
-deployed in dry-run (`5dbc16f`, 2026-12-09: `/book`, pinned live summary and NIFTY lot cap 30, from branch `feature/book`; before it `5ce7c8f`, lot cap alone; before that `1f29d03`, 2026-11-28: fixed -5L loss limit; dry-run books fixed, Kite check; hedges under ₹10 never exited) with the stop/trail engine (log mode), weekly brake, slippage
+deployed in dry-run (`ca3ba0c`, 2026-12-09: lot cap keeps your stop-loss, cut to the lots left; before it `5dbc16f`, 2026-12-09: `/book`, pinned live summary and NIFTY lot cap 30; before that `5ce7c8f`, lot cap alone; before that `1f29d03`, 2026-11-28: fixed -5L loss limit; dry-run books fixed, Kite check; hedges under ₹10 never exited) with the stop/trail engine (log mode), weekly brake, slippage
 logging and near-the-money watchlist. First session Monday 2026-11-02; `/live lock` planned from
 Tuesday if Monday's checks pass. Code is frozen while Colin is away (2026-11-02 to about
 2026-11-14). `/book` and the pinned live summary are built (2026-12-09, spec "The /book command" and
