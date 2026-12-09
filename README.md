@@ -16,6 +16,7 @@ Spec and decisions: https://claude.ai/artifact/6LngquB8RRehHFjzsQX8Hb
 | Lock exit | net at the floor: exit all, 3-minute cool-down, then re-entry allowed with the floor ₹50k lower |
 | Trade cap | 4 trades; a 5th is squared off; when the 4th closes, lockout |
 | Time | 15:06 exit all; no new positions after 15:10; summary after 15:30 |
+| NIFTY lot cap | At most 30 lots per NIFTY contract (`MAX_LOTS_NIFTY`, 0 = off); a fill above it is squared off, only the excess |
 
 Net P&L = booked + open (marked to live ticks) − charges computed per fill.
 Capital is Kite's `opening_balance` plus pledged-holdings `collateral`, read before the open and fixed for the day.
@@ -34,6 +35,10 @@ trailing the rest. Real in `/live`, simulated in dry-run, refused when only some
 
 A pinned message shows each position (quantity, average, LTP, stop and stage, resting
 take-profit), net, trades and the lock floor, edited every 5 s in market hours.
+
+`/live lotcap` makes only the NIFTY lot cap's square-offs real; `/set nifty_max_lots 40` changes the cap
+for the day (raising it is loosening). Like every square-off, it first cancels all open orders on that
+contract, stop-losses included.
 
 Loosening a rule during market hours needs `force`. Pauses expire at the next session.
 Only `TELEGRAM_USER_ID` is accepted.

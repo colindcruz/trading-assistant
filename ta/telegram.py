@@ -200,12 +200,13 @@ LOOSEN_WHEN = {
     "max_trades": "up",          # more trades
     "cooldown_minutes": "down",  # shorter pause before re-entry
     "reentry_floor_step": "up",  # more locked profit risked per re-entry
+    "nifty_max_lots": "up",      # bigger NIFTY positions allowed
 }
 
 
 def classify_change(name: str, old: float, new: float) -> str:
     """'tighten', 'loosen' or 'same'. Unknown names count as loosen (be safe)."""
-    if name == "max_trades":        # 0 = no cap, i.e. unlimited
+    if name in ("max_trades", "nifty_max_lots"):   # 0 = no cap, i.e. unlimited
         old, new = (v if v > 0 else float("inf") for v in (old, new))
     if new == old:
         return "same"

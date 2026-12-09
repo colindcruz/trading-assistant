@@ -14,7 +14,8 @@ from ta.config import ChargeRates, RulePercents, Settings, Thresholds
 # The shipped defaults (fixed -3.5L loss, no cap, lock at 12.5%) are tested separately in test_rules.py.
 RULE_TEST_PERCENTS = RulePercents(loss_limit_rs=0, loss_warn1_rs=0, loss_warn2_rs=0,
                                   lock_arm_pct=10.0, lock_floor_pct=6.67, trail_start_pct=12.5,
-                                  trail_distance_pct=3.4, max_trades=4)
+                                  trail_distance_pct=3.4, max_trades=4,
+                                  nifty_max_lots=0)   # the older scenarios trade 40-100 lots; test_lot_cap.py turns the cap on
 
 
 def make_settings(state_dir: Path | str = ".", **over) -> Settings:

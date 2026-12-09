@@ -79,6 +79,7 @@ class RulePercents:
     trail_start_pct: float = 15.6
     trail_distance_pct: float = 4.25
     max_trades: int = 0                        # 0 = no daily trade cap (decided 2026-10-31)
+    nifty_max_lots: int = 30                   # per NIFTY contract; excess is squared off. 0 = no cap (2026-12-09)
     cooldown_minutes: int = 3
     risk_per_trade_pct: float = 2.5            # Rs 50k at Rs 20L
     reentry_floor_step: float | None = None    # None -> risk per trade
@@ -99,6 +100,7 @@ class RulePercents:
             trail_start_pct=_env_float("TRAIL_START_PCT", cls.trail_start_pct),
             trail_distance_pct=_env_float("TRAIL_DISTANCE_PCT", cls.trail_distance_pct),
             max_trades=_env_int("MAX_TRADES", cls.max_trades),
+            nifty_max_lots=_env_int("MAX_LOTS_NIFTY", cls.nifty_max_lots),
             cooldown_minutes=_env_int("COOLDOWN_MINUTES", cls.cooldown_minutes),
             risk_per_trade_pct=_env_float("RISK_PER_TRADE_PCT", cls.risk_per_trade_pct),
             reentry_floor_step=float(step) if step else None,
@@ -122,10 +124,11 @@ class Thresholds:
     cooldown_minutes: int
     reentry_floor_step: float
     floor_alert_step: float
+    nifty_max_lots: int = 30   # per NIFTY contract (all products); 0 = no cap
 
     # Names /set accepts, and which direction counts as loosening (see telegram.classify_change)
     SETTABLE = ("loss_limit", "loss_warn1", "loss_warn2", "lock_arm", "lock_floor", "trail_start",
-                "trail_distance", "max_trades", "cooldown_minutes", "reentry_floor_step")
+                "trail_distance", "max_trades", "cooldown_minutes", "reentry_floor_step", "nifty_max_lots")
 
     @classmethod
     def from_capital(cls, capital: float, p: RulePercents) -> "Thresholds":
@@ -146,6 +149,7 @@ class Thresholds:
             reentry_floor_step=p.reentry_floor_step if p.reentry_floor_step is not None
             else round(capital * p.risk_per_trade_pct / 100),
             floor_alert_step=p.floor_alert_step,
+            nifty_max_lots=p.nifty_max_lots,
         )
 
     def to_dict(self) -> dict:
@@ -282,6 +286,8 @@ class Settings:
             problems.append("TELEGRAM_USER_ID is not set (commands are only accepted from this user)")
         if not 0 < self.exit_buffer_pct < 40:
             problems.append("EXIT_BUFFER_PCT must be between 0 and 40 (the LPP band is +/-40%)")
+        if self.percents.nifty_max_lots < 0:
+            problems.append("MAX_LOTS_NIFTY must be 0 (no cap) or more")
         if self.percents.max_trades < 0:
             problems.append("MAX_TRADES must be 0 (no cap) or more")
         if self.stop_ladder not in ("v1", "wide"):

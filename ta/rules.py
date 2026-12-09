@@ -222,9 +222,18 @@ def evaluate(state: DayState, net: float, now: datetime, has_open: bool,
     return events
 
 
+@dataclass(frozen=True)
+class LotCapInput:
+    """What the lot cap needs to know about the filled contract, from the service."""
+    index: str          # NIFTY / SENSEX, from the instrument master
+    lot_size: int
+    instrument_qty: int  # open quantity after this fill, all products of this strike/expiry
+    key_qty: int         # open quantity after this fill under the fill's own key (one product)
+
+
 def on_ledger_event(state: DayState, ev: LedgerEvent, now: datetime, trades_opened: int,
-                    no_new_time: tuple[int, int]) -> list[Event]:
-    """React to a fill: the trade counter and the no-new-positions rules."""
+                    no_new_time: tuple[int, int], lot: LotCapInput | None = None) -> list[Event]:
+    """React to a fill: the trade counter, the no-new-positions rules and the NIFTY lot cap."""
     th = state.thresholds
     capped = th.max_trades > 0      # 0 = no daily trade cap
     events: list[Event] = []
@@ -258,7 +267,37 @@ def on_ledger_event(state: DayState, ev: LedgerEvent, now: datetime, trades_open
             state.lockout = True
             state.lockout_reason = "trade cap"
             events.append(Event("TRADE_CAP_LOCKOUT", f"Trade {th.max_trades} closed: trading is done for the day.", urgent=True))
+
+    # NIFTY lot cap. Skipped when a lockout or trade-cap square-off already sells this fill:
+    # never sell the same lots twice.
+    if (lot is not None and ev.kind in ("TRADE_OPENED", "POSITION_INCREASED")
+            and not any(e.square_off for e in events)):
+        cap_event = _lot_cap(th, ev, lot)
+        if cap_event is not None:
+            events.append(cap_event)
     return events
+
+
+def _lot_cap(th, ev: LedgerEvent, lot: LotCapInput) -> Event | None:
+    """NIFTY lot cap (decided 2026-12-09): a contract may hold at most `nifty_max_lots`
+    lots; anything above is squared off, and only that excess. 0 = no cap. Longs only:
+    Phase 1 trades bought options.
+
+    Detection only. The service squares off from its positions poll (Service._enforce_lot_cap),
+    which reads Kite's positions and our pending sells: the one place that sells over-cap lots,
+    so a fill and a poll can never both sell the same excess."""
+    if lot.index != "NIFTY" or th.nifty_max_lots <= 0 or lot.lot_size <= 0:
+        return None
+    cap_qty = th.nifty_max_lots * lot.lot_size
+    excess = lot.instrument_qty - cap_qty
+    qty = min(excess, lot.key_qty)
+    if qty <= 0:
+        return None
+    sym = ev.fill.tradingsymbol
+    return Event("LOT_CAP_OVER",
+                 f"{sym}: {lot.instrument_qty // lot.lot_size} lots open, cap {th.nifty_max_lots} "
+                 f"({cap_qty} qty), excess {qty}.",
+                 reason="lot cap")
 
 
 def _r(x: float) -> str:
