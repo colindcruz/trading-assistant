@@ -82,3 +82,36 @@ def test_judged_upto_moves_with_live_fills(tmp_path):
     b.trades_rows.append(trade("T1", 65, 100.0, ist(2026, 11, 2, 10, 0)))
     advance(svc, holder, clock, seconds=61)
     assert svc.state.judged_upto.startswith("2026-11-02T10:00:00")
+
+
+def test_a_missed_fill_from_before_a_lockout_is_not_squared_off(tmp_path):
+    b = FakeBroker()
+    svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 11, 0))
+    svc.tick()
+    svc.handle_command("/exitall", holder["now"])           # lockout from 11:00
+    persist(svc, clock)
+    b.trades_rows.append(trade("T1", 65, 100.0, ist(2026, 11, 2, 10, 55)))   # missed, made before it
+    b.trades_rows.append(trade("T2", 65, 100.0, ist(2026, 11, 2, 11, 5)))    # missed, made during it
+    svc2, tg2, _, holder2, clock2 = build(tmp_path, b, now=ist(2026, 11, 2, 11, 10))
+    svc2.tick()
+    blocked = [t for t in tg2.sent if "during lockout" in t]
+    assert len(blocked) == 1 and "Added" in blocked[0]
+
+
+def test_a_day_saved_before_this_change_replays_silently(tmp_path):
+    import json
+    b = FakeBroker()
+    svc, tg, _, holder, clock = build(tmp_path, b, now=ist(2026, 11, 2, 15, 0))
+    svc.tick()
+    b.trades_rows.append(trade("T1", 65, 100.0, ist(2026, 11, 2, 15, 12)))
+    advance(svc, holder, clock, seconds=61)
+    persist(svc, clock)
+    dropped = 0
+    for p in tmp_path.rglob("*.json"):                      # drop the new field, as an older record would
+        d = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and "judged_upto" in d:
+            d.pop("judged_upto"); p.write_text(json.dumps(d), encoding="utf-8"); dropped += 1
+    assert dropped == 1
+    svc2, tg2, _, holder2, clock2 = build(tmp_path, b, now=ist(2026, 11, 2, 21, 0))
+    svc2.tick()
+    assert squareoffs(tg2) == []

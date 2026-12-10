@@ -267,6 +267,9 @@ class Service:
         record = load_day_record(self.s.state_dir, now.date())
         if record:
             self.state = DayState.from_dict(record)
+            if "judged_upto" not in record:
+                # saved before judged_upto existed: every fill so far was judged live
+                self.state.judged_upto = now.isoformat()
             self.state.mode = self.store.mode
             if self.state.exiting:
                 self.state.exiting = False
@@ -1202,6 +1205,7 @@ class Service:
                 return "No session today."
             st.lockout = True
             st.lockout_reason = "manual /exitall"
+            st.lockout_at = now.isoformat()
             self._act(Event("MANUAL_EXIT", "Manual exit-all requested.", urgent=True, exit_all=True, reason="manual"), now)
             return "Exit-all started; lockout for the day."
         if name == "set":

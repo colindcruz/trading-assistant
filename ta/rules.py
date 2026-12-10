@@ -59,6 +59,7 @@ class DayState:
 
     lockout: bool = False
     lockout_reason: str = ""
+    lockout_at: str | None = None   # ISO time the lockout began: a replayed fill from before it was allowed
     eod_exit_done: bool = False
     exiting: bool = False           # a sweep is running (also persisted so a restart mid-sweep knows)
     killed: bool = False            # /kill: no order placement for the rest of the day, restarts included
@@ -112,7 +113,7 @@ class DayState:
 
     def blocked_reason(self, now: datetime, no_new_time: tuple[int, int]) -> str | None:
         """Why a new position is not allowed right now, or None if trading is open."""
-        if self.lockout:
+        if self.lockout and (self.lockout_at is None or now >= datetime.fromisoformat(self.lockout_at)):
             return f"lockout ({self.lockout_reason})"
         if self.in_cooldown(now):
             return f"cool-down ({self.cooldown_seconds_left(now)}s left)"
@@ -166,6 +167,7 @@ def evaluate(state: DayState, net: float, now: datetime, has_open: bool,
         state.loss_limit_hit = True
         state.lockout = True
         state.lockout_reason = "loss limit"
+        state.lockout_at = now.isoformat()
         events.append(Event("LOSS_EXIT", f"LOSS LIMIT {_r(-th.loss_limit)} hit: net {_r(net)}. Exiting all and locking the day.",
                             urgent=True, exit_all=has_open, reason="loss limit"))
         return events
@@ -214,6 +216,7 @@ def evaluate(state: DayState, net: float, now: datetime, has_open: bool,
         state.eod_exit_done = True
         state.lockout = True
         state.lockout_reason = "end of day"
+        state.lockout_at = now.isoformat()
         events.append(Event("EOD_EXIT", f"{now.strftime('%H:%M')}: exiting all open positions for the day.",
                             urgent=has_open, exit_all=has_open, reason="end of day"))
     elif not state.eod_exit_done and (now.hour, now.minute) >= exit_all_time:
@@ -270,6 +273,7 @@ def on_ledger_event(state: DayState, ev: LedgerEvent, now: datetime, trades_open
         if capped and n >= th.max_trades and not state.lockout:
             state.lockout = True
             state.lockout_reason = "trade cap"
+            state.lockout_at = now.isoformat()
             events.append(Event("TRADE_CAP_LOCKOUT", f"Trade {th.max_trades} closed: trading is done for the day.", urgent=True))
 
     # NIFTY lot cap. Skipped when a lockout or trade-cap square-off already sells this fill:
