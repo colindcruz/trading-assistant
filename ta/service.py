@@ -1101,9 +1101,10 @@ class Service:
         timeout = self.s.heartbeat_timeout_seconds
         if self.rows and self.session.last_tick_at and self.clock() - self.session.last_tick_at > timeout:
             self.notifier.alert(f"No ticks for {int(self.clock() - self.session.last_tick_at)}s with positions open. Check the connection.",
-                                urgent=True, kind="heartbeat")
+                                urgent=True, kind="heartbeat", repeat_seconds=300, any_text=True)
         if self.last_positions_ok and self.clock() - self.last_positions_ok > timeout:
-            self.notifier.alert(f"Kite REST not responding for {int(self.clock() - self.last_positions_ok)}s.", urgent=True, kind="heartbeat_rest")
+            self.notifier.alert(f"Kite REST not responding for {int(self.clock() - self.last_positions_ok)}s.", urgent=True,
+                                kind="heartbeat_rest", repeat_seconds=300, any_text=True)
         st = self.state
         if st and (st.pause_auto_exit or st.pause_squareoff) and self.clock() - self.last_pause_reminder > 1800:
             self.last_pause_reminder = self.clock()

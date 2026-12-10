@@ -39,14 +39,34 @@ class Telegram:
         self.ntfy_topic = ntfy_topic
         self.http = http
         self.timeout = timeout
+        self.clock = time.monotonic
+        self.blocked_until = 0.0     # Telegram said "Too Many Requests: retry after N": no calls till then
+
+    # ---- rate limit: retrying during a 429 only extends it (2026-12-11: 561 refused sends in 40 min)
+    def _blocked(self, what: str) -> bool:
+        if self.clock() < self.blocked_until:
+            log.warning("Telegram rate-limited for %.0fs more; dropped %s", self.blocked_until - self.clock(), what)
+            return True
+        return False
+
+    def _note_limit(self, status: int, body: dict | None) -> None:
+        if status == 429 or (body and body.get("error_code") == 429):
+            retry = ((body or {}).get("parameters") or {}).get("retry_after") or 30
+            self.blocked_until = self.clock() + float(retry)
 
     # ---- out
     def send(self, text: str) -> bool:
+        if self._blocked("a message: " + text[:60].replace("\n", " ")):
+            return False
         try:
             resp = self.http.post(f"{self.base}/sendMessage",
                                   data={"chat_id": self.chat_id, "text": text}, timeout=self.timeout)
             if not resp.ok:
                 log.error("Telegram send failed: %s %s", resp.status_code, resp.text[:200])
+                try:
+                    self._note_limit(resp.status_code, resp.json())
+                except Exception:  # noqa: BLE001
+                    self._note_limit(resp.status_code, None)
                 return False
             return True
         except Exception as exc:  # noqa: BLE001
@@ -55,9 +75,12 @@ class Telegram:
 
     def _call(self, method: str, payload: dict) -> dict | None:
         """One Bot API call; the decoded body, or None on a network error. Never raises."""
+        if self._blocked(method):
+            return None
         try:
             resp = self.http.post(f"{self.base}/{method}", json=payload, timeout=self.timeout)
             body = resp.json()
+            self._note_limit(getattr(resp, "status_code", 200), body)
         except Exception as exc:  # noqa: BLE001
             log.error("Telegram %s error: %s", method, exc)
             return None
@@ -156,14 +179,16 @@ class Notifier:
         self._last: dict[str, tuple[float, str]] = {}
 
     def alert(self, text: str, urgent: bool = False, kind: str | None = None,
-              repeat_seconds: float | None = None) -> None:
+              repeat_seconds: float | None = None, any_text: bool = False) -> None:
         """`repeat_seconds` overrides the default repeat guard for this kind (e.g. 15 min
-        for a session problem that will not fix itself any faster)."""
+        for a session problem that will not fix itself any faster). `any_text`: the guard
+        holds whatever the text, for alerts whose text changes every time (a counter of
+        seconds); otherwise only the same text is held back."""
         if kind:
             last = self._last.get(kind)
             now = self.clock()
             gap = self.repeat_seconds if repeat_seconds is None else repeat_seconds
-            if last and last[1] == text and now - last[0] < gap:
+            if last and (any_text or last[1] == text) and now - last[0] < gap:
                 return
             self._last[kind] = (now, text)
         if self.is_muted() and not urgent:

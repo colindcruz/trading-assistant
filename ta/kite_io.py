@@ -85,7 +85,11 @@ class KiteSession:
         self.ticker_connected = False
         if old is not None:
             self._on_ticker_thread(old.close)
-        new.connect(threaded=True)
+        # Once the reactor runs (any ticker since startup), connecting must happen on its thread:
+        # called from here the connection was never made, so after the overnight token expiry the
+        # 8:45 token got no ticker and no ticks all day (2026-12-11). Before the first ticker the
+        # reactor is not running and connect() starts it.
+        self._on_ticker_thread(lambda: new.connect(threaded=True))
 
     def _on_ticker_thread(self, fn, *args) -> None:
         """Twisted is not thread-safe: once the reactor runs, socket calls go through it."""
