@@ -72,6 +72,8 @@ class DayState:
     summary_sent: bool = False
 
     void_trades: list[int] = field(default_factory=list)   # ledger trade numbers that were squared off on sight; not counted
+    judged_upto: str | None = None   # ISO time of the latest fill the rules have judged (a restart replays the
+                                     # day's fills: those up to here were judged already and stay silent)
     orders: list[dict] = field(default_factory=list)
     settings_changes: list[dict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -243,11 +245,13 @@ def on_ledger_event(state: DayState, ev: LedgerEvent, now: datetime, trades_open
     if ev.kind == "TRADE_OPENED":
         n = state.counted_trade_no(ev.trade_no)
         if blocked:
-            state.void_trades.append(ev.trade_no)
+            if ev.trade_no not in state.void_trades:
+                state.void_trades.append(ev.trade_no)
             events.append(Event("BLOCKED_SQUAREOFF", f"New position {sym} x{ev.fill.quantity} during {blocked}: squaring off.",
                                 urgent=True, square_off=ev.key, reason=blocked))
         elif capped and n > th.max_trades:
-            state.void_trades.append(ev.trade_no)
+            if ev.trade_no not in state.void_trades:
+                state.void_trades.append(ev.trade_no)
             events.append(Event("TRADE_CAP_SQUAREOFF",
                                 f"Trade {n} of {th.max_trades} opened ({sym}): over the cap, squaring off.",
                                 urgent=True, square_off=ev.key, reason="trade cap"))

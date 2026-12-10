@@ -23,7 +23,7 @@ from datetime import date, datetime, timedelta
 from . import book as bk
 from . import brake, rules, slippage, stops
 from .broker import Broker, DryRunBroker, KiteBroker
-from .clock import at_or_after, before, fmt_hhmm, in_market_hours, is_trading_day, next_trading_day, now_ist, rupees
+from .clock import IST, at_or_after, before, fmt_hhmm, in_market_hours, is_trading_day, next_trading_day, now_ist, rupees
 from .config import Settings, Thresholds
 from .exit_engine import TAG_PREFIX, ExitEngine, SweepResult
 from .exit_logic import (LONG, build_instrument_index, is_open_order, pending_sell_qty, resting_sell_qty,
@@ -439,15 +439,28 @@ class Service:
             key_qty=contracts[fill.key].qty if fill.key in contracts else 0)
 
     def _apply_fill(self, fill: Fill, now: datetime) -> None:
+        """A fill into the ledger, then the rules. On a restart the day's fills are replayed
+        (self.replaying): the ones judged before the restart only rebuild the books (their
+        square-offs, voids and alerts are in the saved day state already); one that came in
+        while we were down is judged at its own fill time, not at the restart's time: a buy
+        made before a cool-down or the 15:10 cut-off was allowed when it was made (2026-12-10)."""
         if self.ledger is None or self.state is None:
             return
+        st = self.state
+        at = fill.ts if fill.ts.tzinfo else fill.ts.replace(tzinfo=IST)
+        upto = datetime.fromisoformat(st.judged_upto) if st.judged_upto else None
+        judged = self.replaying and upto is not None and at <= upto
+        when = at if self.replaying else now
         for ev in self.ledger.apply(fill):
-            log.info("Ledger: %s %s trade=%s", ev.kind, ev.key, ev.trade_no)
-            for event in rules.on_ledger_event(self.state, ev, now, self.ledger.trades_opened, self.s.no_new_time,
-                                               self._lot_cap_input(fill)):
-                self._act(event, now)
+            log.info("Ledger: %s %s trade=%s%s", ev.kind, ev.key, ev.trade_no, " (replay)" if self.replaying else "")
+            if not judged:
+                for event in rules.on_ledger_event(st, ev, when, self.ledger.trades_opened, self.s.no_new_time,
+                                                   self._lot_cap_input(fill)):
+                    self._act(event, now)
             self._stop_on_ledger(ev, fill, now)
             self.dirty = True
+        if upto is None or at > upto:
+            st.judged_upto = at.isoformat()
 
     def _reconcile_trades(self, now: datetime, force: bool = False) -> None:
         """The trades API is exact; apply anything the socket missed (idempotent)."""
