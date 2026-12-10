@@ -255,8 +255,8 @@ class Settings:
             market_open=_env_hhmm("MARKET_OPEN_TIME", "09:15"),
             exit_all_time=_env_hhmm("EXIT_ALL_TIME", "15:06"),
             no_new_time=_env_hhmm("NO_NEW_TIME", "15:10"),
-            summary_time=_env_hhmm("SUMMARY_TIME", "15:30"),
-            market_close=_env_hhmm("MARKET_CLOSE_TIME", "15:40"),
+            summary_time=_env_hhmm("SUMMARY_TIME", "15:45"),   # close moved to 15:45 (2026-12-10)
+            market_close=_env_hhmm("MARKET_CLOSE_TIME", "15:55"),
             guardian_check_time=_env_hhmm("GUARDIAN_CHECK_TIME", "09:00"),
             token_expected_time=_env_hhmm("TOKEN_EXPECTED_TIME", "08:50"),
             state_dir=state_dir,

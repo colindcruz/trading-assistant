@@ -15,7 +15,7 @@ Spec and decisions: https://claude.ai/artifact/6LngquB8RRehHFjzsQX8Hb
 | Profit lock | arms at +₹2L with a floor at +₹1.33L; from a +₹2.5L peak the floor trails ₹68k below the peak, never down |
 | Lock exit | net at the floor: exit all, 3-minute cool-down, then re-entry allowed with the floor ₹50k lower |
 | Trade cap | 4 trades; a 5th is squared off; when the 4th closes, lockout |
-| Time | 15:06 exit all; no new positions after 15:10; summary after 15:30 |
+| Time | 15:06 exit all; no new positions after 15:10; summary after 15:45 (the market closes at 15:45) |
 | NIFTY lot cap | At most 30 lots per NIFTY contract (`MAX_LOTS_NIFTY`, 0 = off); a fill above it is squared off, only the excess |
 
 Net P&L = booked + open (marked to live ticks) − charges computed per fill.

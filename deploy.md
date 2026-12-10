@@ -71,7 +71,7 @@ One rule at a time is possible: `/live lock` makes only the profit lock real (it
 the square-off of anything bought in the 3-minute cool-down after it). Every other rule stays
 dry-run and only alerts; it does not simulate a sale, so the books stay matched to the account.
 `/live` makes everything live, `/dryrun` turns it all back. Mode changes are accepted before
-9:15am or after 3:40pm. Decided 2026-10-31: `/live lock` from Tuesday 2026-11-03, after Monday
+9:15am or after 3:55pm (3:40pm before the close moved to 3:45pm on 2026-12-10). Decided 2026-10-31: `/live lock` from Tuesday 2026-11-03, after Monday
 confirms the Kite connection and that the TA's net matches Kite's.
 
 

@@ -54,8 +54,8 @@ def test_loss_limit_only_alerts_and_does_not_simulate(tmp_path):
 def test_mode_changes_accepted_after_the_close_not_during_the_session(tmp_path):
     svc, tg, b, holder, clock = build(tmp_path, now=ist(2026, 11, 2, 10, 0))
     svc.tick()
-    assert "only accepted before 9:15am or after 3:40pm" in svc.handle_command("/live lock", holder["now"])
-    holder["now"] = ist(2026, 11, 2, 15, 45)
+    assert "only accepted before 9:15am or after 3:55pm" in svc.handle_command("/live lock", holder["now"])
+    holder["now"] = ist(2026, 11, 2, 16, 0)
     assert "LIVE: lock" in svc.handle_command("/live lock", holder["now"])
     assert "Unknown rule" in svc.handle_command("/live stops", holder["now"])
     assert "Mode is now DRYRUN." == svc.handle_command("/dryrun", holder["now"]) and svc.store.live_rules == []
