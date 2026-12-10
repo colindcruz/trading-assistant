@@ -123,7 +123,7 @@ def test_status_lists_stops_and_summary_compares(tmp_path):
     assert "Stops (v1, exits LOG):" in status and "stop 180 (initial); wide 180" in status
     svc.on_order_update(order_update(NIFTY, 2600, 210.0, side="SELL", oid="sell1"))
     advance(svc, holder, clock)
-    holder["now"] = ist(2026, 11, 2, 15, 31)
+    holder["now"] = ist(2026, 11, 2, 15, 46)
     svc.tick()
     assert any("Stops on 1 trades (gross): v1 ₹26,000, wide ₹26,000; actual ₹26,000" in t for t in tg.sent)
 

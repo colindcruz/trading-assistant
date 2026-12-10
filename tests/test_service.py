@@ -301,7 +301,7 @@ def test_eod_exit_and_summary(tmp_path):
     assert svc.state.lockout and svc.state.lockout_reason == "end of day"
     assert [o["qty"] for o in svc.state.orders if o["action"] == "place"] == [65]   # simulated
     assert svc.ledger.quantities() == {"NFO:NIFTY26N0525000CE:MIS": 65}            # the real one is still open
-    holder["now"] = ist(2026, 11, 2, 15, 31)
+    holder["now"] = ist(2026, 11, 2, 15, 46)
     svc.tick()
     summary = next(t for t in tg.sent if "End of day" in t)
     assert "Dry-run: first exit" in summary and "(end of day)" in summary

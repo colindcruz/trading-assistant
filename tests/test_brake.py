@@ -80,12 +80,12 @@ def test_first_ever_day_sets_first_day_and_no_brake(tmp_path):
 def test_friday_summary_carries_the_week_line(tmp_path):
     for d in (MON, TUE, WED, THU):
         save_day_record(tmp_path, {"date": d.isoformat(), "last_net": 50_000})
-    svc, tg, b, holder, clock = build(tmp_path, now=ist(2026, 11, 6, 15, 31))   # Friday after the close
+    svc, tg, b, holder, clock = build(tmp_path, now=ist(2026, 11, 6, 15, 46))   # Friday after the close
     svc.store.first_day = "2026-11-02"
     svc.tick()
     week = [t for t in tg.sent if "Week: net" in t]
     assert week and "Week: net +₹2.00L" in week[0] and "Clean weeks in a row: 1 of 4" in week[0]
     assert "Eligible" not in week[0]
-    svc2, tg2, _, holder2, _ = build(tmp_path / "thu", now=ist(2026, 11, 5, 15, 31))
+    svc2, tg2, _, holder2, _ = build(tmp_path / "thu", now=ist(2026, 11, 5, 15, 46))
     svc2.tick()
     assert not any("Week: net" in t for t in tg2.sent)

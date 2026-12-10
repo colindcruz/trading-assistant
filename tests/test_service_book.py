@@ -165,7 +165,7 @@ def test_summary_new_day_unpins_yesterday(tmp_path):
 def test_summary_last_edit_after_the_close(tmp_path):
     svc, tg, b, holder, clock = start(tmp_path)
     advance(svc, holder, clock)
-    holder["now"] = ist(2026, 11, 2, 15, 45)
+    holder["now"] = ist(2026, 11, 2, 16, 0)
     advance(svc, holder, clock)
     mid = svc.store.pinned["id"]
     assert "(market closed)" in tg.messages[mid]
